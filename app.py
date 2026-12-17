@@ -1,0 +1,1492 @@
+"""
+app.py
+Объединённое браузерное приложение OzonHotelSuite (HotelMatcherOzon + PairCheckerOzon).
+Запускает локальный веб-сервер и автоматически открывает интерфейс в Google Chrome.
+"""
+
+import io
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+from hotel_matcher_ozon import _is_safe_public_url, translate_city_en
+import requests as _req_proxy
+from suite_core import (
+    DISPLAY_PHOTOS,
+    SuiteEngine,
+    extract_mid_and_slug,
+    fetch_google_sheet_xlsx,
+    find_chrome_path,
+    logger,
+    parse_xlsx_bytes,
+)
+
+UI_HTML = r"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>OzonHotelSuite • Матчинг и Сверка пар (Ostrovok ↔ Ozon)</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --card: #1e293b;
+    --card2: #0b1220;
+    --border: #334155;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --blue: #2563eb;
+    --green: #16a34a;
+    --red: #dc2626;
+    --amber: #d97706;
+    --purple: #7c3aed;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    background: rgba(15, 23, 42, 0.96);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .brand { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .pill { background: #1d4ed8; color: #fff; font-size: 11px; padding: 2px 9px; border-radius: 999px; font-weight: 600; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn {
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    padding: 7px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13px;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .btn:hover { filter: brightness(1.15); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-blue { background: var(--blue); border-color: var(--blue); }
+  .btn-green { background: var(--green); border-color: var(--green); }
+  .btn-red { background: var(--red); border-color: var(--red); }
+  .btn-amber { background: var(--amber); border-color: var(--amber); }
+  .btn-purple { background: var(--purple); border-color: var(--purple); }
+  .btn-sm { padding: 4px 10px; font-size: 12px; }
+  .container { max-width: 1480px; margin: 0 auto; padding: 16px 20px 60px; }
+  .setup-box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .gsheet-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: var(--card2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .inp {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 13px;
+  }
+  .inp-url { flex: 1; min-width: 280px; }
+  .inp-num { width: 95px; }
+  textarea {
+    width: 100%;
+    min-height: 115px;
+    background: var(--card2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: Consolas, monospace;
+    font-size: 12.5px;
+    resize: vertical;
+  }
+  .progress-bar-wrap {
+    background: var(--card2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    height: 12px;
+    overflow: hidden;
+    margin: 10px 0 6px;
+  }
+  .progress-bar {
+    height: 100%;
+    background: linear-gradient(90deg, #2563eb, #22c55e);
+    width: 0%;
+    transition: width 0.3s;
+  }
+  .stats-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; align-items: center; justify-content: space-between; }
+  .stats-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .stat {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+  }
+  .pager { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+  .pair-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    margin-bottom: 16px;
+    overflow: hidden;
+  }
+  .pair-card.risk-3 { border-color: #ef4444; }
+  .pair-card.risk-2 { border-color: #f59e0b; }
+  .pair-card.dec-ok { border-color: #22c55e; opacity: 0.9; }
+  .pair-card.dec-err { border-color: #ef4444; }
+  .pair-head {
+    background: #162032;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .pair-head .badges { flex: 1; min-width: 240px; }
+  .pair-head .controls { margin-left: auto; flex-shrink: 0; justify-content: flex-end; }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: #334155;
+  }
+  .b-ok { background: #14532d; color: #86efac; }
+  .b-warn { background: #78350f; color: #fde68a; }
+  .b-err { background: #7f1d1d; color: #fca5a5; }
+  .b-info { background: #1e3a8a; color: #bfdbfe; }
+  .b-meta { background: #312e81; color: #c7d2fe; font-family: Consolas, monospace; }
+  .panels {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1px;
+    background: var(--border);
+  }
+  @media (max-width: 960px) { .panels { grid-template-columns: 1fr; } }
+  .panel { background: var(--card); padding: 12px 14px; }
+  .panel-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .panel-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; flex-shrink: 0; }
+  .panel-name { font-weight: 700; font-size: 15px; }
+  .panel-addr { color: var(--muted); font-size: 12.5px; margin-bottom: 10px; }
+  .photos {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 6px;
+  }
+  @media (max-width: 1200px) { .photos { grid-template-columns: repeat(3, 1fr); } }
+  .photos img {
+    width: 100%;
+    height: 88px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    cursor: zoom-in;
+    background: #0b1220;
+  }
+  .cand-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .cand-tab {
+    padding: 4px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--card2);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .cand-tab.active { background: var(--blue); border-color: var(--blue); }
+  .manual-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px dashed var(--border);
+  }
+  .manual-row input {
+    flex: 1;
+    min-width: 220px;
+    background: var(--card2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+  }
+  .lightbox {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 999;
+    background: rgba(0, 0, 0, 0.88);
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .lightbox.open { display: flex; }
+  .lightbox img { max-width: 94vw; max-height: 92vh; border-radius: 8px; }
+  .modal-bg {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+    background: rgba(0, 0, 0, 0.72);
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal-box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    width: 100%;
+    max-width: 660px;
+    max-height: 90vh;
+    overflow-y: auto;
+  }
+  .chk-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    gap: 8px;
+    margin: 12px 0;
+  }
+  .chk-item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    background: var(--card2);
+    padding: 7px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    cursor: pointer;
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <span>OzonHotelSuite</span>
+    <span class="pill">Матчер + Сверщик • до 15 фото • Google Таблицы</span>
+  </div>
+  <div class="controls">
+    <select id="filterMode" class="btn" onchange="PAGE=1; renderList()">
+      <option value="todo">Неразмеченные (готовые скрываются)</option>
+      <option value="risk">Требуют проверки (готовые скрываются)</option>
+      <option value="all">Показать все (вкл. размеченные)</option>
+      <option value="matched">Только ✅ Матч</option>
+      <option value="addr">Только 📍 Адрес</option>
+      <option value="name">Только 🏷 Название</option>
+      <option value="err">Только ❌ CRM</option>
+    </select>
+    <label class="btn btn-blue" style="cursor:pointer;">
+      📂 Открыть отработанный Excel
+      <input type="file" id="xlsxOpenTop" accept=".xlsx" style="display:none" onchange="uploadXlsx(this)">
+    </label>
+    <button class="btn btn-blue" onclick="copyForWorkSheet()" title="Копирует: url ozon | (пропуск comment) | hotel name | FullAddress">📋 Копировать под таблицу</button>
+    <button class="btn btn-blue" onclick="openCopyModal()">📋 Копировать поля...</button>
+    <button class="btn btn-blue" onclick="exportExcel()">📊 Скачать Excel отчёт</button>
+    <button class="btn btn-red" onclick="shutdownApp()">⏻ Закрыть</button>
+  </div>
+</div>
+
+<div class="container">
+  <div class="setup-box" id="setupBox">
+    <div class="gsheet-row">
+      <b style="white-space:nowrap;">Google Таблица:</b>
+      <input type="text" id="gsheetUrl" class="inp inp-url" placeholder="Вставьте ссылку на Google Таблицу (https://docs.google.com/spreadsheets/d/...)">
+      <span style="color:var(--muted);font-size:12.5px;">Строки от:</span>
+      <input type="number" id="rowFrom" class="inp inp-num" placeholder="235" min="1">
+      <span style="color:var(--muted);font-size:12.5px;">до:</span>
+      <input type="number" id="rowTo" class="inp inp-num" placeholder="435" min="1">
+      <button class="btn btn-blue" id="btnLoadGsheet" onclick="loadGoogleSheet()">📥 Подтянуть (ссылка, MID, Slug)</button>
+      <label class="btn" style="cursor:pointer;">
+        📂 Загрузить .xlsx
+        <input type="file" id="xlsxInput" accept=".xlsx" style="display:none" onchange="uploadXlsx(this)">
+      </label>
+    </div>
+
+    <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">
+      Или вставьте строки через <b>Ctrl+V</b> из Excel / Google Таблиц (ссылка на Островок, MID, Slug, опционально ссылка на Ozon):
+    </div>
+    <textarea id="pasteInput" oninput="PENDING_ROWS=null" placeholder="https://ostrovok.ru/hotel/.../mid10135097/&#9;10135097&#9;hotel-slug&#10;https://ostrovok.ru/hotel/.../mid13366593/&#9;Нет на Ozon"></textarea>
+
+    <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+      <button class="btn btn-blue" onclick="startCheck()">▶ Найти ссылки и сверить пары (до 15 фото)</button>
+      <button class="btn btn-red" id="btnStop" style="display:none" onclick="stopCheck()">⏹ Остановить</button>
+      <span id="statusText" style="color:var(--muted);font-size:13px;">Готов к работе (поддерживает 200+ строк)</span>
+    </div>
+    <div class="progress-bar-wrap" id="progWrap" style="display:none">
+      <div class="progress-bar" id="progBar"></div>
+    </div>
+  </div>
+
+  <div class="stats-row" id="statsRow" style="display:none">
+    <div class="stats-chips" id="statsChips"></div>
+    <div class="pager" id="pagerTop"></div>
+  </div>
+
+  <div id="cardsList"></div>
+  <div class="pager" id="pagerBottom" style="justify-content:center;margin-top:14px;"></div>
+</div>
+
+<div class="lightbox" id="lightbox" onclick="this.classList.remove('open')">
+  <img id="lightboxImg" src="">
+</div>
+
+<div class="modal-bg" id="copyModal" onclick="if(event.target===this) closeCopyModal()">
+  <div class="modal-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <b style="font-size:16px;">Копирование нужных полей (для Excel / Google Таблиц)</b>
+      <button class="btn btn-sm" onclick="closeCopyModal()">✕</button>
+    </div>
+    <div style="font-size:12.5px;color:var(--muted);">Отметьте столбцы, которые нужно скопировать:</div>
+    <div class="chk-grid" id="copyFieldsGrid">
+      <label class="chk-item"><input type="checkbox" value="row_num"> № строки</label>
+      <label class="chk-item"><input type="checkbox" value="ostr_url"> ссылка на Островок</label>
+      <label class="chk-item"><input type="checkbox" value="mid"> master_id (MID)</label>
+      <label class="chk-item"><input type="checkbox" value="slug"> otahotel_id (Slug)</label>
+      <label class="chk-item"><input type="checkbox" value="ozon_url" checked> url ozon</label>
+      <label class="chk-item"><input type="checkbox" value="comment_skip" checked> comment (пропуск)</label>
+      <label class="chk-item"><input type="checkbox" value="ozon_name" checked> hotel name</label>
+      <label class="chk-item"><input type="checkbox" value="ozon_addr" checked> FullAddress</label>
+      <label class="chk-item"><input type="checkbox" value="ostr_name"> our_hotel_name</label>
+      <label class="chk-item"><input type="checkbox" value="city_en"> city_en</label>
+      <label class="chk-item"><input type="checkbox" value="status"> Статус сверки</label>
+      <label class="chk-item"><input type="checkbox" value="photo_sim"> Фото %</label>
+      <label class="chk-item"><input type="checkbox" value="dist_m"> Карта (м)</label>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+      <label style="font-size:13px;">Какие строки:
+        <select id="copyRowFilter" class="btn btn-sm" onchange="updateCopyPreview()">
+          <option value="all">Все строки (по порядку)</option>
+          <option value="ok">Только ✅ Верно / Автоматч</option>
+          <option value="found">Только где есть Ozon URL</option>
+        </select>
+      </label>
+      <label style="font-size:13px;display:flex;align-items:center;gap:5px;cursor:pointer;">
+        <input type="checkbox" id="copyWithHeaders" onchange="updateCopyPreview()"> С заголовками
+      </label>
+    </div>
+    <textarea id="copyPreview" readonly style="min-height:150px;"></textarea>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
+      <button class="btn" onclick="updateCopyPreview()">🔄 Обновить предпросмотр</button>
+      <button class="btn btn-green" onclick="doCopySelectedFields()">📋 Копировать в буфер</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const DISPLAY_PHOTOS = 15;
+let ITEMS = [];
+let PENDING_ROWS = null;
+let POLL = null;
+let PAGE = 1;
+let PAGE_SIZE = 50;
+let LAST_CARD_KEYS = {};
+
+function zoomImg(src) {
+  document.getElementById('lightboxImg').src = src;
+  document.getElementById('lightbox').classList.add('open');
+}
+
+function esc(s) {
+  return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+async function loadGoogleSheet() {
+  const url = document.getElementById('gsheetUrl').value.trim();
+  const row_from = document.getElementById('rowFrom').value.trim();
+  const row_to = document.getElementById('rowTo').value.trim();
+  if (!url) { alert('Вставьте ссылку на Google Таблицу'); return; }
+  const btn = document.getElementById('btnLoadGsheet');
+  btn.disabled = true;
+  btn.textContent = '⏳ Загрузка...';
+  document.getElementById('statusText').textContent = 'Загрузка Google Таблицы (если таблица закрыта — откроется окно Chrome)...';
+  const ctrl = new AbortController();
+  const tm = setTimeout(() => ctrl.abort(), 95000);
+  try {
+    const r = await fetch('/api/load_gsheet', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, row_from, row_to }),
+      signal: ctrl.signal
+    });
+    const d = await r.json();
+    if (d.error) {
+      alert(d.error);
+      document.getElementById('statusText').textContent = 'Ошибка загрузки таблицы';
+      return;
+    }
+    PENDING_ROWS = d.rows || [];
+    document.getElementById('pasteInput').value = d.text || '';
+    document.getElementById('statusText').textContent = `Подтянуто ${PENDING_ROWS.length} строк из Google Таблицы (ссылка, MID, Slug). Нажмите «Найти ссылки и сверить пары».`;
+  } catch (e) {
+    alert(e.name === 'AbortError'
+      ? 'Превышено время ожидания загрузки Google Таблицы (95с). Попробуйте скачать её через «Файл → Скачать → .xlsx» и загрузить кнопкой «Загрузить .xlsx».'
+      : ('Ошибка сети при загрузке Google Таблицы: ' + e));
+    document.getElementById('statusText').textContent = 'Ошибка загрузки таблицы';
+  } finally {
+    clearTimeout(tm);
+    btn.disabled = false;
+    btn.textContent = '📥 Подтянуть (ссылка, MID, Slug)';
+  }
+}
+
+async function uploadXlsx(inp) {
+  if (!inp.files || !inp.files[0]) return;
+  const fd = new FormData();
+  fd.append('file', inp.files[0]);
+  const rf = document.getElementById('rowFrom').value.trim();
+  const rt = document.getElementById('rowTo').value.trim();
+  const qs = (rf || rt) ? `?row_from=${encodeURIComponent(rf)}&row_to=${encodeURIComponent(rt)}` : '';
+  const r = await fetch('/api/parse_xlsx' + qs, { method: 'POST', body: fd });
+  const d = await r.json();
+  if (d.restored) {
+    ITEMS = d.items || [];
+    PENDING_ROWS = null;
+    PAGE = 1;
+    LAST_CARD_KEYS = {};
+    document.getElementById('progWrap').style.display = 'none';
+    document.getElementById('statsRow').style.display = 'flex';
+    document.getElementById('statusText').textContent = `Открыт отработанный отчёт: ${ITEMS.length} строк`;
+    renderStats();
+    renderList(true);
+  } else if (d.rows) {
+    PENDING_ROWS = d.rows;
+    document.getElementById('pasteInput').value = d.text || '';
+    document.getElementById('statusText').textContent = `Загружен Excel (${d.rows.length} строк). Нажмите «Найти ссылки и сверить пары».`;
+  } else {
+    alert(d.error || 'Не удалось прочитать Excel');
+  }
+  inp.value = '';
+}
+
+async function startCheck() {
+  const raw = document.getElementById('pasteInput').value.trim();
+  if (!raw && (!PENDING_ROWS || !PENDING_ROWS.length)) {
+    alert('Вставьте строки, загрузите .xlsx или подтяните Google Таблицу');
+    return;
+  }
+  PAGE = 1;
+  LAST_CARD_KEYS = {};
+  document.getElementById('btnStop').style.display = 'inline-flex';
+  document.getElementById('progWrap').style.display = 'block';
+  document.getElementById('statsRow').style.display = 'flex';
+  await fetch('/api/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ raw, rows: PENDING_ROWS })
+  });
+  if (POLL) clearInterval(POLL);
+  POLL = setInterval(pollState, 1200);
+  pollState();
+}
+
+async function stopCheck() {
+  await fetch('/api/stop', { method: 'POST' });
+}
+
+async function pollState() {
+  const r = await fetch('/api/state');
+  const d = await r.json();
+  ITEMS = d.items || [];
+  const pct = d.total ? Math.round((d.done / d.total) * 100) : 0;
+  document.getElementById('progBar').style.width = pct + '%';
+  document.getElementById('statusText').textContent = d.running
+    ? `Обработано ${d.done} из ${d.total}: ${d.current || ''}`
+    : `Готово: обработано ${d.done} из ${d.total}`;
+  if (!d.running) {
+    document.getElementById('btnStop').style.display = 'none';
+    if (POLL) { clearInterval(POLL); POLL = null; }
+  }
+  renderStats();
+  renderList(false);
+}
+
+function renderStats() {
+  const total = ITEMS.length;
+  const warn = ITEMS.filter(x => (!x.decision || x.decision === 'pending') && ((x.risk || 0) >= 2 || x.status === 'not_found' || x.status === 'found_cand')).length;
+  const matched = ITEMS.filter(x => x.status === 'matched' || x.decision === 'ok').length;
+  const addrDec = ITEMS.filter(x => x.decision === 'addr').length;
+  const nameDec = ITEMS.filter(x => x.decision === 'name').length;
+  const errDec = ITEMS.filter(x => x.decision === 'err').length;
+  document.getElementById('statsChips').innerHTML = `
+    <div class="stat">Всего: <b>${total}</b></div>
+    <div class="stat">Требуют проверки: <b style="color:#fbbf24">${warn}</b></div>
+    <div class="stat">✅ Матч: <b style="color:#4ade80">${matched}</b></div>
+    <div class="stat">📍 Адрес: <b style="color:#60a5fa">${addrDec}</b></div>
+    <div class="stat">🏷 Название: <b style="color:#c084fc">${nameDec}</b></div>
+    <div class="stat">❌ CRM: <b style="color:#f87171">${errDec}</b></div>
+  `;
+}
+
+function getFilteredItems() {
+  const mode = document.getElementById('filterMode').value;
+  let arr = ITEMS.map((it, idx) => ({ it, idx }));
+  if (mode === 'todo') {
+    arr = arr.filter(x => !x.it.decision || x.it.decision === 'pending');
+  } else if (mode === 'risk') {
+    arr = arr.filter(x => !x.it.decision || x.it.decision === 'pending');
+    arr.sort((a, b) => (b.it.risk || 0) - (a.it.risk || 0));
+  } else if (mode === 'matched') {
+    arr = arr.filter(x => x.it.decision === 'ok' || x.it.status === 'matched');
+  } else if (mode === 'addr') {
+    arr = arr.filter(x => x.it.decision === 'addr');
+  } else if (mode === 'name') {
+    arr = arr.filter(x => x.it.decision === 'name');
+  } else if (mode === 'err') {
+    arr = arr.filter(x => x.it.decision === 'err');
+  }
+  return arr;
+}
+
+function renderPagers(totalFiltered) {
+  const size = PAGE_SIZE <= 0 ? Math.max(1, totalFiltered) : PAGE_SIZE;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / size));
+  if (PAGE > totalPages) PAGE = totalPages;
+  const start = (PAGE - 1) * size + 1;
+  const end = Math.min(totalFiltered, PAGE * size);
+  const html = totalFiltered ? `
+    <select class="btn btn-sm" onchange="PAGE_SIZE=Number(this.value); PAGE=1; renderList(true)">
+      <option value="25" ${PAGE_SIZE===25?'selected':''}>По 25</option>
+      <option value="50" ${PAGE_SIZE===50?'selected':''}>По 50</option>
+      <option value="100" ${PAGE_SIZE===100?'selected':''}>По 100</option>
+      <option value="0" ${PAGE_SIZE===0?'selected':''}>Все (${totalFiltered})</option>
+    </select>
+    <button class="btn btn-sm" ${PAGE<=1?'disabled':''} onclick="PAGE--; renderList(true); window.scrollTo(0,0)">← Назад</button>
+    <span style="font-size:12.5px;color:var(--muted);">Стр. <b>${PAGE}</b> из <b>${totalPages}</b> (${start}–${end} из ${totalFiltered})</span>
+    <button class="btn btn-sm" ${PAGE>=totalPages?'disabled':''} onclick="PAGE++; renderList(true); window.scrollTo(0,0)">Вперёд →</button>
+  ` : '';
+  document.getElementById('pagerTop').innerHTML = html;
+  document.getElementById('pagerBottom').innerHTML = html;
+}
+
+function cardRenderKey(it) {
+  const ostr = it.ostr || {};
+  const oz = it.ozon || {};
+  return JSON.stringify([
+    it.status, it.risk, it.decision, it.ostr_photo_offset || 0, it.ozon_photo_offset || 0,
+    (ostr.images || []).length, ostr.name, oz.url, (oz.images || []).length,
+    (it.candidates || []).length, (it.alerts || []).length
+  ]);
+}
+
+function buildCardHtml(it, idx) {
+  const ostr = it.ostr || {};
+  const oz = it.ozon || null;
+  const m = (oz && oz.metrics) ? oz.metrics : {};
+  const riskCls = it.decision === 'ok' ? 'dec-ok' : (it.decision === 'err' ? 'dec-err' : `risk-${it.risk || 0}`);
+
+  const allOImgs = ostr.images || [];
+  const oOff = it.ostr_photo_offset || 0;
+  const oImgs = allOImgs.slice(oOff, oOff + DISPLAY_PHOTOS);
+  const oRangeTxt = allOImgs.length ? `${oOff + 1}–${Math.min(allOImgs.length, oOff + oImgs.length)} из ${allOImgs.length}` : '0 фото';
+
+  const allZImgs = (oz && oz.images) ? oz.images : [];
+  const zOff = it.ozon_photo_offset || 0;
+  const zImgs = allZImgs.slice(zOff, zOff + DISPLAY_PHOTOS);
+  const zRangeTxt = allZImgs.length ? `${zOff + 1}–${Math.min(allZImgs.length, zOff + zImgs.length)} из ${allZImgs.length}` : '0 фото';
+
+  const badges = [];
+  if (m.score !== undefined) {
+    const cls = m.is_match ? 'b-ok' : 'b-warn';
+    badges.push(`<span class="badge ${cls}">Матч: ${m.score}%</span>`);
+  }
+  if (m.photo_sim !== undefined) {
+    const cls = m.photo_sim >= 75 ? 'b-ok' : (m.photo_sim >= 60 ? 'b-warn' : 'b-err');
+    badges.push(`<span class="badge ${cls}">Фото: ${m.photo_sim}%</span>`);
+  }
+  if (m.dist_m !== undefined && m.dist_m !== null) {
+    const cls = m.dist_m <= 250 ? 'b-ok' : 'b-warn';
+    badges.push(`<span class="badge ${cls}">Карта: ${m.dist_m} м</span>`);
+  }
+  if (m.addr_sim !== undefined) badges.push(`<span class="badge">Адрес: ${m.addr_sim}%</span>`);
+  (it.alerts || []).forEach(al => {
+    const cls = al.includes('404') || al.includes('Конфликт') || al.includes('Дубль') ? 'b-err' : (al.includes('Автоматч') ? 'b-ok' : 'b-warn');
+    badges.push(`<span class="badge ${cls}">${esc(al)}</span>`);
+  });
+
+  const candTabs = (it.candidates && it.candidates.length > 0)
+    ? `<div class="cand-tabs">${it.candidates.map((c, ci) => `
+        <button class="cand-tab ${oz && oz.url === c.url ? 'active' : ''}" onclick="pickCand(${idx}, ${ci})">
+          Кандидат ${ci+1} (${c.metrics?.is_match ? '✅ ' : ''}Фото ${c.metrics?.photo_sim ?? 0}%)
+        </button>`).join('')}</div>`
+    : '';
+
+  const qName = encodeURIComponent((ostr.name || '') + ' ' + (ostr.city || '') + ' ozon.ru/travel');
+  const qMail = `https://go.mail.ru/search?q=${qName}`;
+  const qGoogle = `https://www.google.com/search?q=${qName}`;
+
+  return `
+  <div class="pair-card ${riskCls}" id="card_${idx}">
+    <div class="pair-head">
+      <div class="badges">
+        <b>#${it.row_num}</b>
+        ${badges.join('')}
+      </div>
+      <div class="controls">
+        <button class="btn btn-sm ${it.decision==='ok'?'btn-green':''}" onclick="setDec(${idx}, 'ok')">✅ Матч</button>
+        <button class="btn btn-sm ${it.decision==='addr'?'btn-blue':''}" onclick="setDec(${idx}, 'addr')">📍 Адрес</button>
+        <button class="btn btn-sm ${it.decision==='name'?'btn-purple':''}" onclick="setDec(${idx}, 'name')">🏷 Название</button>
+        <button class="btn btn-sm ${it.decision==='err'?'btn-red':''}" onclick="setDec(${idx}, 'err')">❌ CRM</button>
+        <button class="btn btn-sm ${it.decision==='not_found'?'btn-amber':''}" onclick="setDec(${idx}, 'not_found')">🚫 Нет на Озон</button>
+      </div>
+    </div>
+    <div class="panels">
+      <div class="panel">
+        <div class="panel-title">
+          <div>
+            <div class="panel-name">${esc(ostr.name || 'Островок')}</div>
+            <div class="panel-addr">${esc(ostr.address || '')} (${oRangeTxt})</div>
+          </div>
+          <div class="panel-actions">
+            <button class="btn btn-sm btn-amber" onclick="swapPhotos(${idx}, 'ostr')" title="Показать следующие 15 фото или обновить">🔄 Смена</button>
+            <a class="btn btn-sm" href="${esc(ostr.url || it.ostr_url)}" target="_blank" rel="noopener">Перейти на Островок ↗</a>
+          </div>
+        </div>
+        <div class="photos">
+          ${oImgs.map(u => `<img src="${esc(u)}" referrerpolicy="no-referrer" onerror="if(!this.dataset.fb){this.dataset.fb=1;this.src='/api/img?u='+encodeURIComponent('${esc(u)}')}" onclick="zoomImg(this.src)">`).join('') || '<span style="color:var(--muted)">Нет фото</span>'}
+        </div>
+      </div>
+      <div class="panel">
+        ${candTabs}
+        <div class="panel-title">
+          <div>
+            <div class="panel-name">${esc(oz ? (oz.name || 'Ozon Travel') : 'Объект на Ozon не выбран')}</div>
+            <div class="panel-addr">${esc(oz ? (oz.address || '') : '')} ${oz ? `(${zRangeTxt})` : ''}</div>
+          </div>
+          <div class="panel-actions">
+            ${oz && oz.url ? `<button class="btn btn-sm btn-amber" onclick="swapPhotos(${idx}, 'ozon')" title="Показать следующие 15 фото или обновить">🔄 Смена</button>` : ''}
+            ${oz && oz.url ? `<a class="btn btn-sm btn-blue" href="${esc(oz.url)}" target="_blank" rel="noopener">Перейти на Ozon ↗</a>` : ''}
+          </div>
+        </div>
+        <div class="photos">
+          ${zImgs.map(u => `<img src="${esc(u)}" referrerpolicy="no-referrer" onerror="if(!this.dataset.fb){this.dataset.fb=1;this.src='/api/img?u='+encodeURIComponent('${esc(u)}')}" onclick="zoomImg(this.src)">`).join('') || '<span style="color:var(--muted)">Нет фото или кандидат не выбран</span>'}
+        </div>
+        <div class="manual-row">
+          <input type="text" id="man_${idx}" value="${esc(oz ? oz.url : '')}" placeholder="Вставьте ссылку Ozon Travel вручную...">
+          <button class="btn btn-sm btn-blue" onclick="loadManual(${idx})">🔗 Привязать</button>
+          <a class="btn btn-sm" href="${qMail}" target="_blank" rel="noopener">🔎 Mail.ru</a>
+          <a class="btn btn-sm" href="${qGoogle}" target="_blank" rel="noopener">Google</a>
+          <button class="btn btn-sm" onclick="openOzonCopy('${esc(ostr.name || '')}')">🏨 Ozon</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderList(forceFull = true) {
+  const arr = getFilteredItems();
+  renderPagers(arr.length);
+  const size = PAGE_SIZE <= 0 ? Math.max(1, arr.length) : PAGE_SIZE;
+  const pageSlice = arr.slice((PAGE - 1) * size, PAGE * size);
+  const root = document.getElementById('cardsList');
+
+  if (forceFull || root.children.length !== pageSlice.length) {
+    LAST_CARD_KEYS = {};
+    root.innerHTML = pageSlice.map(({ it, idx }) => {
+      LAST_CARD_KEYS[idx] = cardRenderKey(it);
+      return buildCardHtml(it, idx);
+    }).join('');
+    return;
+  }
+
+  // Инкрементальное обновление: перерисовываем только изменившиеся карточки на текущей странице
+  pageSlice.forEach(({ it, idx }) => {
+    const k = cardRenderKey(it);
+    if (LAST_CARD_KEYS[idx] !== k) {
+      LAST_CARD_KEYS[idx] = k;
+      const el = document.getElementById('card_' + idx);
+      if (el) {
+        el.outerHTML = buildCardHtml(it, idx);
+      } else {
+        renderList(true);
+      }
+    }
+  });
+}
+
+function updateSingleCard(idx) {
+  const el = document.getElementById('card_' + idx);
+  if (el && ITEMS[idx]) {
+    LAST_CARD_KEYS[idx] = cardRenderKey(ITEMS[idx]);
+    el.outerHTML = buildCardHtml(ITEMS[idx], idx);
+  } else {
+    renderList(true);
+  }
+}
+
+async function swapPhotos(idx, side) {
+  const r = await fetch('/api/swap_photos', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idx, side })
+  });
+  const d = await r.json();
+  if (d.item) {
+    ITEMS[idx] = d.item;
+    updateSingleCard(idx);
+  }
+}
+
+async function setDec(idx, dec) {
+  await fetch('/api/decision', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idx, decision: dec })
+  });
+  ITEMS[idx].decision = dec;
+  renderStats();
+  renderList(true);
+}
+
+async function pickCand(idx, ci) {
+  await fetch('/api/pick_cand', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idx, cand_idx: ci })
+  });
+  ITEMS[idx].ozon = ITEMS[idx].candidates[ci];
+  ITEMS[idx].ozon_photo_offset = 0;
+  updateSingleCard(idx);
+}
+
+async function loadManual(idx) {
+  const url = document.getElementById('man_' + idx).value.trim();
+  if (!url) return;
+  const r = await fetch('/api/manual_url', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idx, url })
+  });
+  const d = await r.json();
+  if (d.item) {
+    ITEMS[idx] = d.item;
+    renderStats();
+    renderList(true);
+  } else {
+    alert(d.error || 'Не удалось загрузить ссылку Ozon');
+  }
+}
+
+function openOzonCopy(name) {
+  if (navigator.clipboard && name) navigator.clipboard.writeText(name).catch(() => {});
+  window.open('https://www.ozon.ru/travel/hotels/', '_blank', 'noopener');
+}
+
+function copyLinksColumn() {
+  const lines = ITEMS.map(it => {
+    if (it.decision === 'not_found') return 'Нет на Ozon';
+    return (it.ozon && it.ozon.url) ? it.ozon.url : (it.ozon_url || '');
+  });
+  navigator.clipboard.writeText(lines.join('\n')).then(() => {
+    alert(`Скопировано ${lines.length} строк в буфер обмена!`);
+  });
+}
+
+function copyForWorkSheet() {
+  const lines = ITEMS.map(it => {
+    const oz = it.ozon || {};
+    const isNotFound = (it.decision === 'not_found') || (!oz.url && !it.ozon_url);
+    const ozUrl = isNotFound ? '' : (oz.url || it.ozon_url || '');
+    const hName = isNotFound ? '' : (oz.name || '');
+    const hAddr = isNotFound ? '' : (oz.address || '');
+    return [ozUrl, '', hName, hAddr].map(v => String(v).replace(/[\r\n\t]+/g, ' ')).join('\t');
+  });
+  navigator.clipboard.writeText(lines.join('\n')).then(() => {
+    alert(`Скопировано ${lines.length} строк (url ozon | пропуск comment | hotel name | FullAddress). Вставляйте в колонку url ozon!`);
+  });
+}
+
+function openCopyModal() {
+  updateCopyPreview();
+  document.getElementById('copyModal').classList.add('open');
+}
+
+function closeCopyModal() {
+  document.getElementById('copyModal').classList.remove('open');
+}
+
+function updateCopyPreview() {
+  const checks = Array.from(document.querySelectorAll('#copyFieldsGrid input[type=checkbox]:checked')).map(x => x.value);
+  const rowFilter = document.getElementById('copyRowFilter').value;
+  const withHeaders = document.getElementById('copyWithHeaders').checked;
+
+  const headerMap = {
+    row_num: 'Строка', ostr_url: 'ссылка на Островок', mid: 'master_id', slug: 'otahotel_id',
+    ozon_url: 'url ozon', comment_skip: 'comment', ozon_name: 'hotel name', ozon_addr: 'FullAddress',
+    ostr_name: 'our_hotel_name', city_en: 'city_en', status: 'Статус', photo_sim: 'Фото %', dist_m: 'Карта (м)'
+  };
+
+  let rows = ITEMS;
+  if (rowFilter === 'ok') rows = rows.filter(x => x.decision === 'ok' || x.status === 'matched');
+  else if (rowFilter === 'found') rows = rows.filter(x => x.ozon && x.ozon.url);
+
+  const lines = [];
+  if (withHeaders && checks.length) {
+    lines.push(checks.map(c => headerMap[c] || c).join('\t'));
+  }
+  rows.forEach(it => {
+    const ostr = it.ostr || {};
+    const oz = it.ozon || {};
+    const m = oz.metrics || {};
+    const decMap = { ok: 'Матч', addr: 'Адрес', name: 'Название', err: 'CRM', other: 'Другое', not_found: 'Нет на Озон' };
+    const st = decMap[it.decision] || (it.status === 'matched' ? 'Автоматч' : (oz.url ? 'Проверка' : 'Нет на Ozon'));
+    const isNotFound = (it.decision === 'not_found') || (!oz.url && !it.ozon_url);
+    const ozUrl = isNotFound ? '' : (oz.url || it.ozon_url || '');
+    const vals = {
+      row_num: it.row_num || '',
+      ostr_url: ostr.url || it.ostr_url || '',
+      mid: it.mid || '',
+      slug: it.slug || '',
+      ozon_url: ozUrl,
+      comment_skip: '',
+      ozon_name: isNotFound ? '' : (oz.name || ''),
+      ozon_addr: isNotFound ? '' : (oz.address || ''),
+      ostr_name: ostr.name || '',
+      city_en: ostr.city || '',
+      status: st,
+      photo_sim: m.photo_sim !== undefined ? m.photo_sim : '',
+      dist_m: m.dist_m !== undefined && m.dist_m !== null ? m.dist_m : ''
+    };
+    lines.push(checks.map(c => String(vals[c] ?? '').replace(/[\r\n\t]+/g, ' ')).join('\t'));
+  });
+  document.getElementById('copyPreview').value = lines.join('\n');
+}
+
+function doCopySelectedFields() {
+  updateCopyPreview();
+  const txt = document.getElementById('copyPreview').value;
+  navigator.clipboard.writeText(txt).then(() => {
+    alert('Скопировано в буфер обмена! Можно вставлять (Ctrl+V) в Google Таблицы или Excel.');
+    closeCopyModal();
+  });
+}
+
+function exportExcel() {
+  window.location.href = '/api/export_xlsx';
+}
+
+async function shutdownApp() {
+  if (!confirm('Закрыть OzonHotelSuite?')) return;
+  try { await fetch('/api/shutdown', { method: 'POST' }); } catch {}
+  document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:Segoe UI,sans-serif;font-size:18px;color:#e2e8f0;background:#0f172a;">✅ Программа закрыта. Эту вкладку можно закрыть крестиком.</div>';
+  setTimeout(() => window.close(), 300);
+}
+</script>
+</body>
+</html>
+"""
+
+
+class ServerState:
+    def __init__(self):
+        self.engine = SuiteEngine()
+        self.items = []
+        self.orig_rows_meta = {}
+        self.orig_col_count = 0
+        self.running = False
+        self.stop_flag = False
+        self.done = 0
+        self.total = 0
+        self.current = ""
+        self.lock = threading.Lock()
+
+    def parse_raw_rows(self, raw_text):
+        rows = []
+        for idx, line in enumerate(raw_text.splitlines(), 1):
+            line = line.strip("\r\n")
+            if not line.strip():
+                continue
+            parts = line.split("\t") if "\t" in line else re.split(r"\s{2,}|;", line)
+            ostr_u, ozon_u, mid_v, slug_v = "", "", "", ""
+            for p in parts:
+                ps = p.strip()
+                if not ostr_u and "ostrovok.ru" in ps.lower():
+                    ostr_u = ps
+                elif not ozon_u and "ozon.ru" in ps.lower():
+                    ozon_u = ps
+                elif not mid_v and ps.isdigit() and 5 <= len(ps) <= 10:
+                    mid_v = ps
+                elif not slug_v and ps and " " not in ps and "-" in ps and "http" not in ps.lower():
+                    slug_v = ps
+            ostr_u, mid_c, slug_c = extract_mid_and_slug(ostr_u, mid_v, slug_v)
+            if ostr_u or mid_c:
+                if idx not in self.orig_rows_meta:
+                    self.orig_rows_meta[idx] = [{"val": p.strip(), "link": ""} for p in parts]
+                    self.orig_col_count = max(self.orig_col_count, len(parts))
+                rows.append({
+                    "row_num": idx,
+                    "ostr_url": ostr_u,
+                    "mid": mid_c,
+                    "slug": slug_c,
+                    "ozon_url": ozon_u,
+                })
+        return rows
+
+    def start_batch(self, raw_text="", pre_rows=None):
+        rows = pre_rows if (pre_rows and len(pre_rows) > 0) else self.parse_raw_rows(raw_text)
+        with self.lock:
+            self.items = [
+                {
+                    **r,
+                    "mode": "pair" if (r.get("ozon_url") and "ozon.ru" in r.get("ozon_url", "").lower()) else "search",
+                    "risk": 0,
+                    "alerts": [],
+                    "ostr": None,
+                    "ozon": None,
+                    "candidates": [],
+                    "decision": "pending",
+                    "ostr_photo_offset": 0,
+                    "ozon_photo_offset": 0,
+                }
+                for r in rows
+            ]
+            self.total = len(rows)
+            self.done = 0
+            self.running = True
+            self.stop_flag = False
+            self.current = "Запуск..."
+        threading.Thread(target=self._worker, args=(rows,), daemon=True).start()
+
+    def _worker(self, rows):
+        from concurrent.futures import ThreadPoolExecutor
+        hotel_id_map = {}
+        empty_streak = 0
+        prefetch_pool = ThreadPoolExecutor(max_workers=3)
+        for i, row in enumerate(rows):
+            if self.stop_flag:
+                break
+            # Фоновая предзагрузка следующих 4 страниц Островка в кэш
+            for pf_i in range(i + 1, min(len(rows), i + 5)):
+                pf_r = rows[pf_i]
+                prefetch_pool.submit(
+                    self.engine.ostr.fetch_hotel_data,
+                    pf_r.get("ostr_url"),
+                    pf_r.get("mid") or None,
+                    pf_r.get("slug") or None,
+                )
+            if i > 0 and i % 15 == 0:
+                with self.lock:
+                    self.current = "Передышка 5с (защита от лимитов)..."
+                for _ in range(5):
+                    if self.stop_flag:
+                        break
+                    time.sleep(1.0)
+            with self.lock:
+                self.current = row.get("ostr_url") or f"MID {row.get('mid', '')}"
+            try:
+                res = self.engine.process_row(dict(row))
+                if res.get("mode") == "search" and not res.get("candidates"):
+                    empty_streak += 1
+                    if empty_streak >= 3:
+                        empty_streak = 0
+                        with self.lock:
+                            self.current = "Пауза 15с (поисковик просит передышку) и повтор..."
+                        for _ in range(15):
+                            if self.stop_flag:
+                                break
+                            time.sleep(1.0)
+                        if not self.stop_flag:
+                            res = self.engine.process_row(dict(row))
+                else:
+                    empty_streak = 0
+            except Exception as e:
+                logger.error(f"Row {row.get('row_num')} error: {e}")
+                res = {
+                    **row,
+                    "mode": "search",
+                    "status": "error",
+                    "risk": 3,
+                    "alerts": [f"Ошибка обработки: {e}"],
+                    "ostr": {"url": row.get("ostr_url", ""), "name": "Ошибка", "address": "", "images": []},
+                    "ozon": None,
+                    "candidates": [],
+                    "decision": "pending",
+                    "ostr_photo_offset": 0,
+                    "ozon_photo_offset": 0,
+                }
+
+            oz = res.get("ozon")
+            if oz and oz.get("hotelId"):
+                hid = str(oz["hotelId"])
+                if hid in hotel_id_map:
+                    res["alerts"].append(f"Дубль hotelId со строкой #{hotel_id_map[hid]}")
+                    res["risk"] = max(res.get("risk", 0), 3)
+                else:
+                    hotel_id_map[hid] = res["row_num"]
+            with self.lock:
+                self.items[i] = res
+                self.done = i + 1
+        with self.lock:
+            self.running = False
+            self.current = ""
+        prefetch_pool.shutdown(wait=False)
+
+
+STATE = ServerState()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/":
+            body = UI_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/api/img":
+            qs = urllib.parse.parse_qs(parsed.query)
+            img_u = (qs.get("u") or [""])[0]
+            if not _is_safe_public_url(img_u, ("ostrovok.ru", "ozonusercontent.com")):
+                self.send_error(403)
+                return
+            try:
+                r = _req_proxy.get(img_u, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+                if r.status_code == 200:
+                    ct = r.headers.get("Content-Type", "image/jpeg")
+                    self.send_response(200)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Content-Length", str(len(r.content)))
+                    self.end_headers()
+                    self.wfile.write(r.content)
+                    return
+            except Exception:
+                pass
+            self.send_error(502)
+        elif parsed.path == "/api/state":
+            with STATE.lock:
+                self._send_json({
+                    "running": STATE.running,
+                    "done": STATE.done,
+                    "total": STATE.total,
+                    "current": STATE.current,
+                    "items": STATE.items,
+                })
+        elif parsed.path == "/api/export_xlsx":
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Результаты"
+
+            thin = Side(border_style="thin", color="CBD5E1")
+            border = Border(left=thin, right=thin, top=thin, bottom=thin)
+            align = Alignment(vertical="center", wrap_text=False)
+            head_fill = PatternFill("solid", fgColor="E2E8F0")
+            head_font = Font(bold=True, color="0F172A")
+            green_sep_fill = PatternFill("solid", fgColor="22C55E")
+            link_font = Font(color="005BFF", underline="single")
+            red_text = Font(color="DC2626")
+            warn_fill = PatternFill("solid", fgColor="FEF3C7")
+            err_fill = PatternFill("solid", fgColor="FEE2E2")
+            ok_fill = PatternFill("solid", fgColor="DCFCE7")
+
+            with STATE.lock:
+                items_snap = list(STATE.items)
+                orig_meta = dict(STATE.orig_rows_meta)
+                orig_cols = max(STATE.orig_col_count, 5)
+
+            main_headers = [
+                "data", "user", "ссылка на Островок", "master_id", "otahotel_id",
+                "url ozon", "comment", "hotel name", "FullAddress", "our_hotel_name", "city_en",
+            ]
+            diag_headers = ["Статус сверки", "Фото %", "Карта (м)", "Причина / Замечания"]
+
+            sep_col = len(main_headers) + 1
+            for c_i, h_txt in enumerate(main_headers, 1):
+                cell = ws.cell(1, c_i, h_txt)
+                cell.fill = head_fill
+                cell.font = head_font
+                cell.alignment = align
+                cell.border = border
+
+            ws.cell(1, sep_col, "").fill = green_sep_fill
+
+            for r_i, h_txt in enumerate(diag_headers, sep_col + 1):
+                cell = ws.cell(1, r_i, h_txt)
+                cell.fill = head_fill
+                cell.font = head_font
+                cell.alignment = align
+                cell.border = border
+
+            for row_offset, it in enumerate(items_snap, 2):
+                r_num = it.get("row_num")
+                ostr = it.get("ostr") or {}
+                oz = it.get("ozon") or {}
+                m = oz.get("metrics") or {}
+                orig_cells = orig_meta.get(r_num) or []
+
+                data_val = it.get("data") or (orig_cells[0].get("val", "") if len(orig_cells) > 0 and "http" not in orig_cells[0].get("val", "").lower() else "")
+                user_val = it.get("user") or (orig_cells[1].get("val", "") if len(orig_cells) > 1 and not orig_cells[1].get("val", "").isdigit() else "")
+                ostr_link = ostr.get("url") or it.get("ostr_url", "")
+                res_url = "" if it.get("decision") == "not_found" else (oz.get("url") or "")
+                dec = it.get("decision", "pending")
+                status_map = {"ok": "Матч", "addr": "Адрес", "name": "Название", "err": "CRM", "other": "Другое", "not_found": "Нет на Озон"}
+                status_txt = status_map.get(dec) or (
+                    "Автоматч" if it.get("status") == "matched" else (
+                        "Есть недочёты" if (it.get("risk", 0) >= 2) else ("Ок" if oz else "Нет на Ozon")
+                    )
+                )
+                alerts_txt = "; ".join(it.get("alerts") or [])
+                is_nf = (dec == "not_found") or (not res_url)
+                city_en_val = it.get("city_en") or translate_city_en(ostr.get("city", "")) or ostr.get("city", "")
+                our_name_val = it.get("our_hotel_name") or ostr.get("name", "")
+
+                row_tint = err_fill if (dec == "err" or it.get("risk", 0) >= 3) else (warn_fill if it.get("risk", 0) >= 2 else (ok_fill if (dec == "ok" or it.get("status") == "matched") else None))
+
+                main_vals = [
+                    data_val,
+                    user_val,
+                    ostr_link,
+                    it.get("mid", ""),
+                    it.get("slug", ""),
+                    res_url,
+                    "",
+                    "" if is_nf else oz.get("name", ""),
+                    "" if is_nf else oz.get("address", ""),
+                    our_name_val,
+                    city_en_val,
+                ]
+                for c_i, mv in enumerate(main_vals, 1):
+                    c_obj = ws.cell(row_offset, c_i, mv)
+                    c_obj.alignment = align
+                    c_obj.border = border
+                    if c_i == 3 and ostr_link:
+                        c_obj.hyperlink = ostr_link
+                        c_obj.font = link_font
+                    elif c_i == 6 and res_url:
+                        c_obj.hyperlink = res_url
+                        c_obj.font = link_font
+                    if c_i in (6, 8, 9) and row_tint:
+                        c_obj.fill = row_tint
+
+                ws.cell(row_offset, sep_col, "").fill = green_sep_fill
+
+                diag_vals = [
+                    status_txt,
+                    m.get("photo_sim", ""),
+                    m.get("dist_m", ""),
+                    alerts_txt,
+                ]
+                for offset_c, dv in enumerate(diag_vals):
+                    c_obj = ws.cell(row_offset, sep_col + 1 + offset_c, dv)
+                    c_obj.alignment = align
+                    c_obj.border = border
+                    if row_tint:
+                        c_obj.fill = row_tint
+
+            main_widths = [12, 14, 24, 12, 24, 46, 12, 32, 40, 32, 16]
+            for c_i, w in enumerate(main_widths, 1):
+                ws.column_dimensions[get_column_letter(c_i)].width = w
+            ws.column_dimensions[get_column_letter(sep_col)].width = 3.5
+            for offset_c, w in enumerate([16, 10, 11, 34]):
+                ws.column_dimensions[get_column_letter(sep_col + 1 + offset_c)].width = w
+
+            ws_meta = wb.create_sheet("_pair_meta")
+            ws_meta.sheet_state = "hidden"
+            meta_payload = json.dumps({"items": items_snap, "orig_meta": orig_meta, "orig_cols": orig_cols}, ensure_ascii=False)
+            for chunk_idx in range(0, len(meta_payload), 30000):
+                ws_meta.cell((chunk_idx // 30000) + 1, 1, meta_payload[chunk_idx:chunk_idx + 30000])
+
+            buf = io.BytesIO()
+            wb.save(buf)
+            data = buf.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            self.send_header("Content-Disposition", "attachment; filename=ozon_suite_result.xlsx")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        ln = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(ln) if ln > 0 else b""
+
+        if parsed.path == "/api/parse_xlsx":
+            try:
+                qs = urllib.parse.parse_qs(parsed.query)
+                rf = qs.get("row_from", [None])[0]
+                rt = qs.get("row_to", [None])[0]
+                m = re.search(b"\r\n\r\n(.*)\r\n--", raw, re.S)
+                xlsx_bytes = m.group(1) if m else raw
+                res = parse_xlsx_bytes(xlsx_bytes, row_from=rf or None, row_to=rt or None)
+                if res.get("restored"):
+                    with STATE.lock:
+                        STATE.items = res["items"]
+                        STATE.orig_rows_meta = res["orig_meta"]
+                        STATE.orig_col_count = res["orig_cols"]
+                        STATE.running = False
+                        STATE.total = len(STATE.items)
+                        STATE.done = STATE.total
+                    self._send_json({"restored": True, "items": STATE.items})
+                else:
+                    rows = res["rows"]
+                    with STATE.lock:
+                        STATE.orig_rows_meta = res["orig_meta"]
+                        STATE.orig_col_count = res["orig_cols"]
+                    lines = [
+                        (f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}\t{r['ozon_url']}" if r.get("ozon_url") else f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}").rstrip("\t")
+                        for r in rows
+                    ]
+                    self._send_json({"rows": rows, "text": "\n".join(lines)})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 400)
+            return
+
+        payload = json.loads(raw.decode("utf-8") or "{}")
+
+        if parsed.path == "/api/load_gsheet":
+            if STATE.running:
+                self._send_json({"error": "Сейчас идёт обработка списка. Сначала нажмите «⏹ Остановить»."}, 400)
+                return
+            try:
+                sheet_url = payload.get("url", "")
+                try:
+                    xlsx_bytes = fetch_google_sheet_xlsx(sheet_url)
+                except ValueError:
+                    xlsx_bytes = STATE.engine.fetch_google_sheet_via_browser(sheet_url)
+                rf = payload.get("row_from") or None
+                rt = payload.get("row_to") or None
+                res = parse_xlsx_bytes(xlsx_bytes, row_from=rf, row_to=rt)
+                rows = res.get("rows") or []
+                with STATE.lock:
+                    STATE.orig_rows_meta = res.get("orig_meta") or {}
+                    STATE.orig_col_count = res.get("orig_cols") or 5
+                lines = [
+                        (f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}\t{r['ozon_url']}" if r.get("ozon_url") else f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}").rstrip("\t")
+                        for r in rows
+                    ]
+                self._send_json({"rows": rows, "text": "\n".join(lines)})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 400)
+
+        elif parsed.path == "/api/start":
+            STATE.start_batch(raw_text=payload.get("raw", ""), pre_rows=payload.get("rows"))
+            self._send_json({"ok": True})
+
+        elif parsed.path == "/api/stop":
+            STATE.stop_flag = True
+            self._send_json({"ok": True})
+
+        elif parsed.path == "/api/shutdown":
+            STATE.stop_flag = True
+            self._send_json({"ok": True})
+            def _bye():
+                time.sleep(0.4)
+                STATE.engine.close()
+                os._exit(0)
+            threading.Thread(target=_bye, daemon=True).start()
+
+        elif parsed.path == "/api/decision":
+            idx = int(payload["idx"])
+            with STATE.lock:
+                if 0 <= idx < len(STATE.items):
+                    STATE.items[idx]["decision"] = payload["decision"]
+            self._send_json({"ok": True})
+
+        elif parsed.path == "/api/pick_cand":
+            idx = int(payload["idx"])
+            ci = int(payload["cand_idx"])
+            with STATE.lock:
+                if 0 <= idx < len(STATE.items):
+                    cands = STATE.items[idx].get("candidates") or []
+                    if 0 <= ci < len(cands):
+                        STATE.items[idx]["ozon"] = cands[ci]
+                        STATE.items[idx]["ozon_photo_offset"] = 0
+            self._send_json({"ok": True})
+
+        elif parsed.path == "/api/swap_photos":
+            idx = int(payload["idx"])
+            side = payload.get("side", "ostr")
+            with STATE.lock:
+                item = STATE.items[idx] if 0 <= idx < len(STATE.items) else None
+            if not item:
+                self._send_json({"error": "Строка не найдена"}, 404)
+                return
+
+            if side == "ostr":
+                ostr = item.get("ostr") or {}
+                imgs = ostr.get("images") or []
+                off = item.get("ostr_photo_offset") or 0
+                if len(imgs) > DISPLAY_PHOTOS:
+                    new_off = off + DISPLAY_PHOTOS
+                    if new_off >= len(imgs):
+                        new_off = 0
+                    with STATE.lock:
+                        STATE.items[idx]["ostr_photo_offset"] = new_off
+                        updated = STATE.items[idx]
+                    self._send_json({"item": updated})
+                    return
+                elif len(imgs) > 1:
+                    # Если фото <= 15, сдвигаем порядок, чтобы показать другие ракурсы в начале
+                    rotated = imgs[3:] + imgs[:3] if len(imgs) > 3 else imgs[1:] + imgs[:1]
+                    with STATE.lock:
+                        STATE.items[idx]["ostr"]["images"] = rotated
+                        STATE.items[idx]["ostr_photo_offset"] = 0
+                        updated = STATE.items[idx]
+                    self._send_json({"item": updated})
+                    return
+            else:
+                oz = item.get("ozon")
+                if oz:
+                    imgs = oz.get("images") or []
+                    off = item.get("ozon_photo_offset") or 0
+                    if len(imgs) > DISPLAY_PHOTOS:
+                        new_off = off + DISPLAY_PHOTOS
+                        if new_off >= len(imgs):
+                            new_off = 0
+                        with STATE.lock:
+                            STATE.items[idx]["ozon_photo_offset"] = new_off
+                            updated = STATE.items[idx]
+                        self._send_json({"item": updated})
+                        return
+                    elif len(imgs) > 1:
+                        rotated = imgs[3:] + imgs[:3] if len(imgs) > 3 else imgs[1:] + imgs[:1]
+                        with STATE.lock:
+                            STATE.items[idx]["ozon"]["images"] = rotated
+                            STATE.items[idx]["ozon_photo_offset"] = 0
+                            updated = STATE.items[idx]
+                        self._send_json({"item": updated})
+                        return
+
+            with STATE.lock:
+                updated = STATE.items[idx]
+            self._send_json({"item": updated})
+
+        elif parsed.path == "/api/manual_url":
+            idx = int(payload["idx"])
+            url = (payload.get("url") or "").strip()
+            with STATE.lock:
+                item = STATE.items[idx] if 0 <= idx < len(STATE.items) else None
+            if not item:
+                self._send_json({"error": "Строка не найдена"}, 404)
+                return
+            clean_oz = STATE.engine.browser._clean_ozon_url(url) or url
+            if not clean_oz:
+                self._send_json({"error": "Пустая ссылка"}, 400)
+                return
+            cached = STATE.engine.cache.get_ozon_page(clean_oz.split("?")[0])
+            if cached:
+                det = dict(cached)
+                det["url"] = clean_oz
+            else:
+                prev_oz = item.get("ozon") or {}
+                det = {
+                    "url": clean_oz,
+                    "name": prev_oz.get("name", "") if prev_oz.get("url") == clean_oz else "",
+                    "address": prev_oz.get("address", "") if prev_oz.get("url") == clean_oz else "",
+                    "images": [],
+                    "metrics": {},
+                }
+            with STATE.lock:
+                STATE.items[idx]["ozon"] = det
+                STATE.items[idx]["ozon_photo_offset"] = 0
+                STATE.items[idx]["decision"] = "ok"
+                STATE.items[idx]["alerts"] = []
+                STATE.items[idx]["risk"] = 0
+                updated = STATE.items[idx]
+            self._send_json({"item": updated})
+
+        else:
+            self.send_error(404)
+
+
+def main():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{port}/"
+    logger.info(f"OzonHotelSuite started at {url}")
+    print(f"OzonHotelSuite запущен: {url}")
+
+    def _open_browser():
+        time.sleep(0.7)
+        chrome = find_chrome_path()
+        if chrome:
+            try:
+                subprocess.Popen([chrome, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except Exception:
+                pass
+        webbrowser.open(url)
+
+    threading.Thread(target=_open_browser, daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        STATE.engine.close()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
