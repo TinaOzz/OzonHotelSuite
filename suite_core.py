@@ -17,6 +17,11 @@ from concurrent.futures import ThreadPoolExecutor
 import openpyxl
 import requests
 
+from booking_core import (
+    _clean_booking_url,
+    extract_booking_by_external_id,
+    extract_booking_page_details,
+)
 from hotel_matcher_ozon import (
     BrowserOzonSearcher,
     MatchEngineOzon,
@@ -132,12 +137,12 @@ def fetch_google_sheet_xlsx(sheet_url):
     return resp.content
 
 
-def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None):
+def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None, aggregator="ozon"):
     """
     Разбирает .xlsx (из файла или Google Таблицы).
     Если есть скрытый лист _pair_meta — возвращает {"restored": True, ...}.
     Иначе извлекает строки (с фильтрацией по диапазону row_from..row_to),
-    автоматически определяя Островок URL, MID, Slug и Ozon URL.
+    автоматически определяя Островок URL, MID, Slug, Ozon URL и Booking external_id.
     """
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
 
@@ -147,6 +152,7 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None):
         meta_obj = json.loads("".join(chunks))
         return {
             "restored": True,
+            "aggregator": meta_obj.get("aggregator") or "ozon",
             "items": meta_obj.get("items") or [],
             "orig_meta": {int(k): v for k, v in (meta_obj.get("orig_meta") or {}).items()},
             "orig_cols": int(meta_obj.get("orig_cols") or 5),
@@ -164,6 +170,7 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None):
     col_slug = None
     col_ostr = None
     col_ozon = None
+    col_ext_id = None
     col_our_name = None
     col_city_en = None
     for c in range(1, max_c + 1):
@@ -174,6 +181,8 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None):
             col_user = c
         elif hv in ("master_id", "master id", "mid", "id"):
             col_mid = c
+        elif hv in ("external_id", "external id", "external_code", "external code", "booking_id", "booking id"):
+            col_ext_id = c
         elif hv in ("slug", "слаг", "otahotel_id", "ota_hotel_id"):
             col_slug = c
         elif any(k in hv for k in ("островок", "ostrovok", "url_ostrovok", "ссылка на ос")):
@@ -196,7 +205,9 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None):
         row_cells = []
         o_u = ""
         z_u = ""
+        bk_u = ""
         mid_v = ""
+        ext_v = ""
         slug_v = ""
         data_v = ""
         user_v = ""
@@ -225,6 +236,8 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None):
                 city_en_v = val
             elif c == col_mid and val:
                 mid_v = val
+            elif c == col_ext_id and val:
+                ext_v = re.sub(r"\D", "", val)
             elif c == col_slug and val and "http" not in val.lower():
                 slug_v = val
             elif c == col_ostr and cand and "ozon.ru" not in cand.lower():
@@ -237,12 +250,16 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None):
                 o_u = cand
             elif not z_u and "ozon.ru" in cand.lower():
                 z_u = cand
-            elif not mid_v and val.isdigit() and 5 <= len(val) <= 10:
+            elif not bk_u and "booking.com/hotel" in cand.lower():
+                bk_u = cand
+            elif not mid_v and val.isdigit() and 4 <= len(val) <= 10:
                 mid_v = val
+            elif aggregator == "booking" and not ext_v and val.isdigit() and 3 <= len(val) <= 12 and c != col_mid:
+                ext_v = val
 
         # Пропускаем явную шапку таблицы
         joined_low = " ".join(x["val"].lower() for x in row_cells)
-        if r == 1 and not o_u and ("master_id" in joined_low or "slug" in joined_low or "островок" in joined_low):
+        if r == 1 and not o_u and ("master_id" in joined_low or "external_id" in joined_low or "external_code" in joined_low or "slug" in joined_low or "островок" in joined_low):
             continue
 
         o_u, mid_clean, slug_clean = extract_mid_and_slug(o_u, mid_v, slug_v)
@@ -264,8 +281,10 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None):
             "user": user_v,
             "ostr_url": o_u,
             "mid": mid_clean,
+            "ext_id": ext_v,
             "slug": slug_clean,
             "ozon_url": z_u,
+            "booking_url": bk_u,
             "our_hotel_name": our_name_v,
             "city_en": city_en_v,
         })
@@ -450,7 +469,110 @@ class SuiteEngine:
             "mid": ostr_raw.get("mid") or mid,
         }
 
+    def process_booking_row(self, row_item):
+        ostr_url = (row_item.get("ostr_url") or "").strip()
+        mid = (row_item.get("mid") or "").strip()
+        slug = (row_item.get("slug") or "").strip()
+        ext_id = (row_item.get("ext_id") or "").strip()
+        booking_url = (row_item.get("booking_url") or "").strip()
+
+        ostr_raw = self.ostr.fetch_hotel_data(ostr_url, mid=mid or None, slug=slug or None)
+        ostr_data = self._format_ostr(ostr_raw, ostr_url, mid=mid)
+
+        if not ostr_data or not ostr_data.get("name"):
+            return {
+                **row_item,
+                "aggregator": "booking",
+                "mode": "pair",
+                "status": "error",
+                "risk": 3,
+                "alerts": ["Островок не загрузился или 404"],
+                "ostr": ostr_data or {"url": ostr_url, "name": "Ошибка загрузки", "address": "", "images": []},
+                "ozon": None,
+                "candidates": [],
+                "decision": "pending",
+                "ostr_photo_offset": 0,
+                "ozon_photo_offset": 0,
+            }
+
+        _, mid_f, slug_f = extract_mid_and_slug(ostr_data.get("url") or ostr_url, mid, slug)
+        row_item["mid"] = mid_f or mid
+        row_item["slug"] = slug_f or slug
+
+        if booking_url and "booking.com" in booking_url.lower():
+            bk_det = self.run_in_browser_thread(
+                extract_booking_page_details, self.browser, booking_url, external_id=ext_id, cache=self.cache
+            )
+        elif ext_id:
+            bk_det = self.run_in_browser_thread(
+                extract_booking_by_external_id, self.browser, ext_id, cache=self.cache
+            )
+        else:
+            bk_det = None
+
+        alerts = []
+        risk = 0
+        if not bk_det:
+            alerts.append("Отель Booking не найден по external_id" if ext_id else "Не указан external_id Booking")
+            risk = 3
+            status = "not_found"
+        else:
+            metrics = self.compare_pair_metrics(ostr_data, bk_det)
+            name_sim = compare_names(ostr_data.get("name", ""), bk_det.get("name", ""))
+            addr_sim_f = metrics["addr_sim"] / 100.0
+            photo_sim_f = metrics["photo_sim"] / 100.0
+            dist_m = metrics["dist_m"]
+
+            is_match = False
+            if not metrics["house_conflict"] and not metrics["unit_conflict"]:
+                if photo_sim_f >= 0.72 and (name_sim >= 0.45 or (dist_m is not None and dist_m <= 250)):
+                    is_match = True
+                elif name_sim >= 0.78 and (dist_m is not None and dist_m <= 200):
+                    is_match = True
+                elif dist_m is not None and dist_m <= 120 and (name_sim >= 0.55 or photo_sim_f >= 0.62):
+                    is_match = True
+
+            geo_score = 1.0 if (dist_m is not None and dist_m <= 120) else (0.75 if (dist_m is not None and dist_m <= 300) else 0.0)
+            score = round(max(photo_sim_f, 0.5 * name_sim + 0.5 * max(addr_sim_f, geo_score)) * 100)
+            metrics["score"] = min(100, score)
+            metrics["is_match"] = is_match
+
+            if metrics["house_conflict"]:
+                alerts.append("Конфликт номера дома!")
+                risk = max(risk, 3)
+            if metrics["unit_conflict"]:
+                alerts.append("Конфликт номера квартиры/корпуса!")
+                risk = max(risk, 3)
+            if dist_m is not None and dist_m > 350:
+                alerts.append(f"Далеко по карте: {dist_m} м")
+                risk = max(risk, 2)
+            if bk_det.get("images") and ostr_data.get("images") and metrics["photo_sim"] < 65:
+                alerts.append(f"Низкое сходство фото: {metrics['photo_sim']}%")
+                risk = max(risk, 2)
+            if not is_match and risk < 2:
+                alerts.append("Нужна проверка пары")
+                risk = 2
+            bk_det["metrics"] = metrics
+            status = "matched" if (is_match and risk == 0) else "warn"
+
+        return {
+            **row_item,
+            "aggregator": "booking",
+            "mode": "pair",
+            "status": status,
+            "risk": risk,
+            "alerts": alerts,
+            "ostr": ostr_data,
+            "ozon": bk_det,
+            "candidates": [],
+            "decision": "pending",
+            "ostr_photo_offset": 0,
+            "ozon_photo_offset": 0,
+        }
+
     def process_row(self, row_item):
+        if row_item.get("aggregator") == "booking":
+            return self.process_booking_row(row_item)
         ostr_url = (row_item.get("ostr_url") or "").strip()
         ozon_url = (row_item.get("ozon_url") or "").strip()
         mid = (row_item.get("mid") or "").strip()

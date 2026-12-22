@@ -21,6 +21,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from booking_core import _clean_booking_url, extract_booking_by_external_id
 from hotel_matcher_ozon import _is_safe_public_url, translate_city_en
 import requests as _req_proxy
 from suite_core import (
@@ -312,6 +313,45 @@ UI_HTML = r"""<!DOCTYPE html>
     cursor: pointer;
     font-size: 13px;
   }
+  .agg-bar {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .agg-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+    margin-right: 4px;
+  }
+  .agg-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    border: 1.5px solid var(--border);
+    background: var(--card2);
+    color: var(--text);
+    cursor: pointer;
+    transition: all 0.15s ease;
+    text-align: left;
+  }
+  .agg-card:hover { border-color: #64748b; }
+  .agg-card.active-ozon {
+    border-color: #005bff;
+    background: rgba(0, 91, 255, 0.14);
+    box-shadow: 0 0 0 1px rgba(0, 91, 255, 0.35);
+  }
+  .agg-card.active-booking {
+    border-color: #006ce4;
+    background: rgba(0, 53, 128, 0.32);
+    box-shadow: 0 0 0 1px rgba(0, 108, 228, 0.4);
+  }
+  .agg-title { font-size: 13.5px; font-weight: 700; line-height: 1.15; }
+  .agg-sub { font-size: 11px; color: var(--muted); line-height: 1.2; }
 </style>
 </head>
 <body>
@@ -344,6 +384,32 @@ UI_HTML = r"""<!DOCTYPE html>
 
 <div class="container">
   <div class="setup-box" id="setupBox">
+    <div class="agg-bar">
+      <span class="agg-label">Агрегатор:</span>
+      <button type="button" class="agg-card active-ozon" id="aggBtn_ozon" onclick="setAggregator('ozon')">
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#005BFF"/>
+          <circle cx="12" cy="16" r="5" stroke="#fff" stroke-width="2.6"/>
+          <path d="M19.5 11.5H26L19.5 20.5H26" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <div class="agg-title">Ozon Travel</div>
+          <div class="agg-sub">Островок ↔ Ozon (поиск и сверка)</div>
+        </div>
+      </button>
+      <button type="button" class="agg-card" id="aggBtn_booking" onclick="setAggregator('booking')">
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#003580"/>
+          <text x="6.5" y="22.5" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-weight="800" font-size="18">B</text>
+          <circle cx="23.5" cy="21" r="2.3" fill="#009FE3"/>
+        </svg>
+        <div>
+          <div class="agg-title">Booking.com</div>
+          <div class="agg-sub">master_id ↔ external_id (по кодам)</div>
+        </div>
+      </button>
+    </div>
+
     <div class="gsheet-row">
       <b style="white-space:nowrap;">Google Таблица:</b>
       <input type="text" id="gsheetUrl" class="inp inp-url" placeholder="Вставьте ссылку на Google Таблицу (https://docs.google.com/spreadsheets/d/...)">
@@ -358,13 +424,13 @@ UI_HTML = r"""<!DOCTYPE html>
       </label>
     </div>
 
-    <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">
+    <div id="pasteHint" style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">
       Или вставьте строки через <b>Ctrl+V</b> из Excel / Google Таблиц (ссылка на Островок, MID, Slug, опционально ссылка на Ozon):
     </div>
     <textarea id="pasteInput" oninput="PENDING_ROWS=null" placeholder="https://ostrovok.ru/hotel/.../mid10135097/&#9;10135097&#9;hotel-slug&#10;https://ostrovok.ru/hotel/.../mid13366593/&#9;Нет на Ozon"></textarea>
 
     <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap;">
-      <button class="btn btn-blue" onclick="startCheck()">▶ Найти ссылки и сверить пары (до 15 фото)</button>
+      <button class="btn btn-blue" id="btnStartCheck" onclick="startCheck()">▶ Найти ссылки и сверить пары (до 15 фото)</button>
       <button class="btn btn-red" id="btnStop" style="display:none" onclick="stopCheck()">⏹ Остановить</button>
       <span id="statusText" style="color:var(--muted);font-size:13px;">Готов к работе (поддерживает 200+ строк)</span>
     </div>
@@ -430,12 +496,37 @@ UI_HTML = r"""<!DOCTYPE html>
 
 <script>
 const DISPLAY_PHOTOS = 15;
+let CURRENT_AGGREGATOR = 'ozon';
 let ITEMS = [];
 let PENDING_ROWS = null;
 let POLL = null;
 let PAGE = 1;
 let PAGE_SIZE = 50;
 let LAST_CARD_KEYS = {};
+
+function setAggregator(agg) {
+  CURRENT_AGGREGATOR = (agg === 'booking') ? 'booking' : 'ozon';
+  const ozBtn = document.getElementById('aggBtn_ozon');
+  const bkBtn = document.getElementById('aggBtn_booking');
+  if (ozBtn) ozBtn.className = 'agg-card' + (CURRENT_AGGREGATOR === 'ozon' ? ' active-ozon' : '');
+  if (bkBtn) bkBtn.className = 'agg-card' + (CURRENT_AGGREGATOR === 'booking' ? ' active-booking' : '');
+  const hint = document.getElementById('pasteHint');
+  const inp = document.getElementById('pasteInput');
+  const btn = document.getElementById('btnStartCheck');
+  const gbtn = document.getElementById('btnLoadGsheet');
+  if (CURRENT_AGGREGATOR === 'booking') {
+    if (hint) hint.innerHTML = 'Или вставьте строки через <b>Ctrl+V</b> из Excel / Google Таблиц (<b>master_id</b> Островка и <b>external_id</b> Booking — два столбика):';
+    if (inp) inp.placeholder = 'master_id\texternal_id\n7547854\t26240\n7619094\t462680';
+    if (btn) btn.textContent = '▶ Найти и сверить Островок ↔ Booking (до 15 фото)';
+    if (gbtn) gbtn.textContent = '📥 Подтянуть (master_id, external_id)';
+  } else {
+    if (hint) hint.innerHTML = 'Или вставьте строки через <b>Ctrl+V</b> из Excel / Google Таблиц (ссылка на Островок, MID, Slug, опционально ссылка на Ozon):';
+    if (inp) inp.placeholder = 'https://ostrovok.ru/hotel/.../mid10135097/\t10135097\thotel-slug\nhttps://ostrovok.ru/hotel/.../mid13366593/\tНет на Ozon';
+    if (btn) btn.textContent = '▶ Найти ссылки и сверить пары (до 15 фото)';
+    if (gbtn) gbtn.textContent = '📥 Подтянуть (ссылка, MID, Slug)';
+  }
+  PENDING_ROWS = null;
+}
 
 function zoomImg(src) {
   document.getElementById('lightboxImg').src = src;
@@ -461,7 +552,7 @@ async function loadGoogleSheet() {
     const r = await fetch('/api/load_gsheet', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url, row_from, row_to }),
+      body: JSON.stringify({ url, row_from, row_to, aggregator: CURRENT_AGGREGATOR }),
       signal: ctrl.signal
     });
     const d = await r.json();
@@ -481,7 +572,9 @@ async function loadGoogleSheet() {
   } finally {
     clearTimeout(tm);
     btn.disabled = false;
-    btn.textContent = '📥 Подтянуть (ссылка, MID, Slug)';
+    btn.textContent = CURRENT_AGGREGATOR === 'booking'
+      ? '📥 Подтянуть (master_id, external_id)'
+      : '📥 Подтянуть (ссылка, MID, Slug)';
   }
 }
 
@@ -491,10 +584,14 @@ async function uploadXlsx(inp) {
   fd.append('file', inp.files[0]);
   const rf = document.getElementById('rowFrom').value.trim();
   const rt = document.getElementById('rowTo').value.trim();
-  const qs = (rf || rt) ? `?row_from=${encodeURIComponent(rf)}&row_to=${encodeURIComponent(rt)}` : '';
+  const qsParts = [`aggregator=${encodeURIComponent(CURRENT_AGGREGATOR)}`];
+  if (rf) qsParts.push(`row_from=${encodeURIComponent(rf)}`);
+  if (rt) qsParts.push(`row_to=${encodeURIComponent(rt)}`);
+  const qs = '?' + qsParts.join('&');
   const r = await fetch('/api/parse_xlsx' + qs, { method: 'POST', body: fd });
   const d = await r.json();
   if (d.restored) {
+    if (d.aggregator) setAggregator(d.aggregator);
     ITEMS = d.items || [];
     PENDING_ROWS = null;
     PAGE = 1;
@@ -528,7 +625,7 @@ async function startCheck() {
   await fetch('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ raw, rows: PENDING_ROWS })
+    body: JSON.stringify({ raw, rows: PENDING_ROWS, aggregator: CURRENT_AGGREGATOR })
   });
   if (POLL) clearInterval(POLL);
   POLL = setInterval(pollState, 1200);
@@ -542,6 +639,9 @@ async function stopCheck() {
 async function pollState() {
   const r = await fetch('/api/state');
   const d = await r.json();
+  if (d.aggregator && d.aggregator !== CURRENT_AGGREGATOR && !ITEMS.length) {
+    setAggregator(d.aggregator);
+  }
   ITEMS = d.items || [];
   const pct = d.total ? Math.round((d.done / d.total) * 100) : 0;
   document.getElementById('progBar').style.width = pct + '%';
@@ -560,8 +660,8 @@ function renderStats() {
   const total = ITEMS.length;
   const warn = ITEMS.filter(x => (!x.decision || x.decision === 'pending') && ((x.risk || 0) >= 2 || x.status === 'not_found' || x.status === 'found_cand')).length;
   const matched = ITEMS.filter(x => x.status === 'matched' || x.decision === 'ok').length;
-  const addrDec = ITEMS.filter(x => x.decision === 'addr').length;
-  const nameDec = ITEMS.filter(x => x.decision === 'name').length;
+  const addrDec = ITEMS.filter(x => x.decision === 'addr' || (x.flags || []).includes('addr')).length;
+  const nameDec = ITEMS.filter(x => x.decision === 'name' || (x.flags || []).includes('name')).length;
   const errDec = ITEMS.filter(x => x.decision === 'err').length;
   document.getElementById('statsChips').innerHTML = `
     <div class="stat">Всего: <b>${total}</b></div>
@@ -584,9 +684,9 @@ function getFilteredItems() {
   } else if (mode === 'matched') {
     arr = arr.filter(x => x.it.decision === 'ok' || x.it.status === 'matched');
   } else if (mode === 'addr') {
-    arr = arr.filter(x => x.it.decision === 'addr');
+    arr = arr.filter(x => x.it.decision === 'addr' || (x.it.flags || []).includes('addr'));
   } else if (mode === 'name') {
-    arr = arr.filter(x => x.it.decision === 'name');
+    arr = arr.filter(x => x.it.decision === 'name' || (x.it.flags || []).includes('name'));
   } else if (mode === 'err') {
     arr = arr.filter(x => x.it.decision === 'err');
   }
@@ -620,7 +720,7 @@ function cardRenderKey(it) {
   return JSON.stringify([
     it.status, it.risk, it.decision, it.ostr_photo_offset || 0, it.ozon_photo_offset || 0,
     (ostr.images || []).length, ostr.name, oz.url, (oz.images || []).length,
-    (it.candidates || []).length, (it.alerts || []).length
+    (it.candidates || []).length, (it.alerts || []).length, it.flags || []
   ]);
 }
 
@@ -666,7 +766,11 @@ function buildCardHtml(it, idx) {
         </button>`).join('')}</div>`
     : '';
 
-  const qName = encodeURIComponent((ostr.name || '') + ' ' + (ostr.city || '') + ' ozon.ru/travel');
+  const isBk = (it.aggregator || CURRENT_AGGREGATOR) === 'booking';
+  const partnerLabel = isBk ? 'Booking.com' : 'Ozon Travel';
+  const notFoundLabel = isBk ? 'Нет на Booking' : 'Нет на Озон';
+  const qDomain = isBk ? 'booking.com' : 'ozon.ru/travel';
+  const qName = encodeURIComponent((ostr.name || '') + ' ' + (ostr.city || '') + ' ' + qDomain);
   const qMail = `https://go.mail.ru/search?q=${qName}`;
   const qGoogle = `https://www.google.com/search?q=${qName}`;
 
@@ -679,10 +783,10 @@ function buildCardHtml(it, idx) {
       </div>
       <div class="controls">
         <button class="btn btn-sm ${it.decision==='ok'?'btn-green':''}" onclick="setDec(${idx}, 'ok')">✅ Матч</button>
-        <button class="btn btn-sm ${it.decision==='addr'?'btn-blue':''}" onclick="setDec(${idx}, 'addr')">📍 Адрес</button>
-        <button class="btn btn-sm ${it.decision==='name'?'btn-purple':''}" onclick="setDec(${idx}, 'name')">🏷 Название</button>
+        <button class="btn btn-sm ${((it.flags||[]).includes('addr')||it.decision==='addr')?'btn-blue':''}" onclick="toggleFlag(${idx}, 'addr')">📍 Адрес</button>
+        <button class="btn btn-sm ${((it.flags||[]).includes('name')||it.decision==='name')?'btn-purple':''}" onclick="toggleFlag(${idx}, 'name')">🏷 Название</button>
         <button class="btn btn-sm ${it.decision==='err'?'btn-red':''}" onclick="setDec(${idx}, 'err')">❌ CRM</button>
-        <button class="btn btn-sm ${it.decision==='not_found'?'btn-amber':''}" onclick="setDec(${idx}, 'not_found')">🚫 Нет на Озон</button>
+        <button class="btn btn-sm ${it.decision==='not_found'?'btn-amber':''}" onclick="setDec(${idx}, 'not_found')">🚫 ${notFoundLabel}</button>
       </div>
     </div>
     <div class="panels">
@@ -705,23 +809,23 @@ function buildCardHtml(it, idx) {
         ${candTabs}
         <div class="panel-title">
           <div>
-            <div class="panel-name">${esc(oz ? (oz.name || 'Ozon Travel') : 'Объект на Ozon не выбран')}</div>
+            <div class="panel-name">${esc(oz ? (oz.name || partnerLabel) : ('Объект на ' + partnerLabel + ' не выбран'))}</div>
             <div class="panel-addr">${esc(oz ? (oz.address || '') : '')} ${oz ? `(${zRangeTxt})` : ''}</div>
           </div>
           <div class="panel-actions">
             ${oz && oz.url ? `<button class="btn btn-sm btn-amber" onclick="swapPhotos(${idx}, 'ozon')" title="Показать следующие 15 фото или обновить">🔄 Смена</button>` : ''}
-            ${oz && oz.url ? `<a class="btn btn-sm btn-blue" href="${esc(oz.url)}" target="_blank" rel="noopener">Перейти на Ozon ↗</a>` : ''}
+            ${oz && oz.url ? `<a class="btn btn-sm btn-blue" href="${esc(oz.url)}" target="_blank" rel="noopener">Перейти на ${isBk ? 'Booking' : 'Ozon'} ↗</a>` : ''}
           </div>
         </div>
         <div class="photos">
           ${zImgs.map(u => `<img src="${esc(u)}" referrerpolicy="no-referrer" onerror="if(!this.dataset.fb){this.dataset.fb=1;this.src='/api/img?u='+encodeURIComponent('${esc(u)}')}" onclick="zoomImg(this.src)">`).join('') || '<span style="color:var(--muted)">Нет фото или кандидат не выбран</span>'}
         </div>
         <div class="manual-row">
-          <input type="text" id="man_${idx}" value="${esc(oz ? oz.url : '')}" placeholder="Вставьте ссылку Ozon Travel вручную...">
+          <input type="text" id="man_${idx}" value="${esc(oz ? oz.url : '')}" placeholder="${isBk ? 'Вставьте ссылку Booking.com или external_id...' : 'Вставьте ссылку Ozon Travel вручную...'}">
           <button class="btn btn-sm btn-blue" onclick="loadManual(${idx})">🔗 Привязать</button>
           <a class="btn btn-sm" href="${qMail}" target="_blank" rel="noopener">🔎 Mail.ru</a>
           <a class="btn btn-sm" href="${qGoogle}" target="_blank" rel="noopener">Google</a>
-          <button class="btn btn-sm" onclick="openOzonCopy('${esc(ostr.name || '')}')">🏨 Ozon</button>
+          ${isBk ? '' : `<button class="btn btn-sm" onclick="openOzonCopy('${esc(ostr.name || '')}')">🏨 Ozon</button>`}
         </div>
       </div>
     </div>
@@ -792,6 +896,19 @@ async function setDec(idx, dec) {
   renderList(true);
 }
 
+async function toggleFlag(idx, flag) {
+  const r = await fetch('/api/toggle_flag', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idx, flag })
+  });
+  const d = await r.json();
+  if (d.flags !== undefined) {
+    ITEMS[idx].flags = d.flags;
+    renderStats();
+    updateSingleCard(idx);
+  }
+}
+
 async function pickCand(idx, ci) {
   await fetch('/api/pick_cand', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -813,7 +930,12 @@ async function loadManual(idx) {
   if (d.item) {
     ITEMS[idx] = d.item;
     renderStats();
-    renderList(true);
+    updateSingleCard(idx);
+    const btn = document.querySelector(`#card_${idx} .manual-row button.btn-blue`);
+    if (btn) {
+      btn.textContent = '✓ Привязано';
+      setTimeout(() => { if (btn) btn.textContent = '🔗 Привязать'; }, 1500);
+    }
   } else {
     alert(d.error || 'Не удалось загрузить ссылку Ozon');
   }
@@ -881,7 +1003,9 @@ function updateCopyPreview() {
     const oz = it.ozon || {};
     const m = oz.metrics || {};
     const decMap = { ok: 'Матч', addr: 'Адрес', name: 'Название', err: 'CRM', other: 'Другое', not_found: 'Нет на Озон' };
-    const st = decMap[it.decision] || (it.status === 'matched' ? 'Автоматч' : (oz.url ? 'Проверка' : 'Нет на Ozon'));
+    const fl = (it.flags || []).map(f => ({ addr: 'Адрес', name: 'Название' }[f] || f));
+    let st = decMap[it.decision] || (it.status === 'matched' ? 'Автоматч' : (oz.url ? 'Проверка' : 'Нет на Ozon'));
+    if (it.decision === 'ok' && fl.length) st = `Матч (${fl.join(', ')})`;
     const isNotFound = (it.decision === 'not_found') || (!oz.url && !it.ozon_url);
     const ozUrl = isNotFound ? '' : (oz.url || it.ozon_url || '');
     const vals = {
@@ -932,6 +1056,7 @@ async function shutdownApp() {
 class ServerState:
     def __init__(self):
         self.engine = SuiteEngine()
+        self.aggregator = "ozon"
         self.items = []
         self.orig_rows_meta = {}
         self.orig_col_count = 0
@@ -942,22 +1067,29 @@ class ServerState:
         self.current = ""
         self.lock = threading.Lock()
 
-    def parse_raw_rows(self, raw_text):
+    def parse_raw_rows(self, raw_text, aggregator="ozon"):
         rows = []
         for idx, line in enumerate(raw_text.splitlines(), 1):
             line = line.strip("\r\n")
             if not line.strip():
                 continue
-            parts = line.split("\t") if "\t" in line else re.split(r"\s{2,}|;", line)
-            ostr_u, ozon_u, mid_v, slug_v = "", "", "", ""
+            low_line = line.lower()
+            if idx == 1 and any(h in low_line for h in ("master_id", "external_id", "external_code")) and "http" not in low_line:
+                continue
+            parts = line.split("\t") if "\t" in line else re.split(r"\s{2,}|;|,", line)
+            ostr_u, ozon_u, bk_u, mid_v, ext_v, slug_v = "", "", "", "", "", ""
             for p in parts:
                 ps = p.strip()
                 if not ostr_u and "ostrovok.ru" in ps.lower():
                     ostr_u = ps
                 elif not ozon_u and "ozon.ru" in ps.lower():
                     ozon_u = ps
-                elif not mid_v and ps.isdigit() and 5 <= len(ps) <= 10:
+                elif not bk_u and "booking.com/hotel" in ps.lower():
+                    bk_u = ps
+                elif not mid_v and ps.isdigit() and 4 <= len(ps) <= 10:
                     mid_v = ps
+                elif aggregator == "booking" and not ext_v and ps.isdigit() and 3 <= len(ps) <= 12:
+                    ext_v = ps
                 elif not slug_v and ps and " " not in ps and "-" in ps and "http" not in ps.lower():
                     slug_v = ps
             ostr_u, mid_c, slug_c = extract_mid_and_slug(ostr_u, mid_v, slug_v)
@@ -969,18 +1101,23 @@ class ServerState:
                     "row_num": idx,
                     "ostr_url": ostr_u,
                     "mid": mid_c,
+                    "ext_id": ext_v,
                     "slug": slug_c,
                     "ozon_url": ozon_u,
+                    "booking_url": bk_u,
                 })
         return rows
 
-    def start_batch(self, raw_text="", pre_rows=None):
-        rows = pre_rows if (pre_rows and len(pre_rows) > 0) else self.parse_raw_rows(raw_text)
+    def start_batch(self, raw_text="", pre_rows=None, aggregator="ozon"):
+        agg = "booking" if aggregator == "booking" else "ozon"
+        rows = pre_rows if (pre_rows and len(pre_rows) > 0) else self.parse_raw_rows(raw_text, aggregator=agg)
         with self.lock:
+            self.aggregator = agg
             self.items = [
                 {
                     **r,
-                    "mode": "pair" if (r.get("ozon_url") and "ozon.ru" in r.get("ozon_url", "").lower()) else "search",
+                    "aggregator": agg,
+                    "mode": "pair" if (agg == "booking" or (r.get("ozon_url") and "ozon.ru" in r.get("ozon_url", "").lower())) else "search",
                     "risk": 0,
                     "alerts": [],
                     "ostr": None,
@@ -997,9 +1134,9 @@ class ServerState:
             self.running = True
             self.stop_flag = False
             self.current = "Запуск..."
-        threading.Thread(target=self._worker, args=(rows,), daemon=True).start()
+        threading.Thread(target=self._worker, args=(rows, agg), daemon=True).start()
 
-    def _worker(self, rows):
+    def _worker(self, rows, agg="ozon"):
         from concurrent.futures import ThreadPoolExecutor
         hotel_id_map = {}
         empty_streak = 0
@@ -1026,7 +1163,9 @@ class ServerState:
             with self.lock:
                 self.current = row.get("ostr_url") or f"MID {row.get('mid', '')}"
             try:
-                res = self.engine.process_row(dict(row))
+                row_in = dict(row)
+                row_in["aggregator"] = agg
+                res = self.engine.process_row(row_in)
                 if res.get("mode") == "search" and not res.get("candidates"):
                     empty_streak += 1
                     if empty_streak >= 3:
@@ -1038,7 +1177,7 @@ class ServerState:
                                 break
                             time.sleep(1.0)
                         if not self.stop_flag:
-                            res = self.engine.process_row(dict(row))
+                            res = self.engine.process_row(row_in)
                 else:
                     empty_streak = 0
             except Exception as e:
@@ -1101,7 +1240,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/img":
             qs = urllib.parse.parse_qs(parsed.query)
             img_u = (qs.get("u") or [""])[0]
-            if not _is_safe_public_url(img_u, ("ostrovok.ru", "ozonusercontent.com")):
+            if not _is_safe_public_url(img_u, ("ostrovok.ru", "ozonusercontent.com", "bstatic.com")):
                 self.send_error(403)
                 return
             try:
@@ -1121,6 +1260,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/state":
             with STATE.lock:
                 self._send_json({
+                    "aggregator": STATE.aggregator,
                     "running": STATE.running,
                     "done": STATE.done,
                     "total": STATE.total,
@@ -1145,13 +1285,14 @@ class Handler(BaseHTTPRequestHandler):
             ok_fill = PatternFill("solid", fgColor="DCFCE7")
 
             with STATE.lock:
+                agg_snap = STATE.aggregator
                 items_snap = list(STATE.items)
                 orig_meta = dict(STATE.orig_rows_meta)
                 orig_cols = max(STATE.orig_col_count, 5)
 
             main_headers = [
-                "data", "user", "ссылка на Островок", "master_id", "otahotel_id",
-                "url ozon", "comment", "hotel name", "FullAddress", "our_hotel_name", "city_en",
+                "data", "user", "ссылка на Островок", "master_id", "external_id" if agg_snap == "booking" else "otahotel_id",
+                "url booking" if agg_snap == "booking" else "url ozon", "comment", "hotel name", "FullAddress", "our_hotel_name", "city_en",
             ]
             diag_headers = ["Статус сверки", "Фото %", "Карта (м)", "Причина / Замечания"]
 
@@ -1190,6 +1331,9 @@ class Handler(BaseHTTPRequestHandler):
                         "Есть недочёты" if (it.get("risk", 0) >= 2) else ("Ок" if oz else "Нет на Ozon")
                     )
                 )
+                flags_list = [{"addr": "Адрес", "name": "Название"}.get(f, f) for f in (it.get("flags") or [])]
+                if dec == "ok" and flags_list:
+                    status_txt = f"Матч ({', '.join(flags_list)})"
                 alerts_txt = "; ".join(it.get("alerts") or [])
                 is_nf = (dec == "not_found") or (not res_url)
                 city_en_val = it.get("city_en") or translate_city_en(ostr.get("city", "")) or ostr.get("city", "")
@@ -1247,7 +1391,7 @@ class Handler(BaseHTTPRequestHandler):
 
             ws_meta = wb.create_sheet("_pair_meta")
             ws_meta.sheet_state = "hidden"
-            meta_payload = json.dumps({"items": items_snap, "orig_meta": orig_meta, "orig_cols": orig_cols}, ensure_ascii=False)
+            meta_payload = json.dumps({"aggregator": agg_snap, "items": items_snap, "orig_meta": orig_meta, "orig_cols": orig_cols}, ensure_ascii=False)
             for chunk_idx in range(0, len(meta_payload), 30000):
                 ws_meta.cell((chunk_idx // 30000) + 1, 1, meta_payload[chunk_idx:chunk_idx + 30000])
 
@@ -1273,27 +1417,32 @@ class Handler(BaseHTTPRequestHandler):
                 qs = urllib.parse.parse_qs(parsed.query)
                 rf = qs.get("row_from", [None])[0]
                 rt = qs.get("row_to", [None])[0]
+                agg = qs.get("aggregator", ["ozon"])[0]
                 m = re.search(b"\r\n\r\n(.*)\r\n--", raw, re.S)
                 xlsx_bytes = m.group(1) if m else raw
-                res = parse_xlsx_bytes(xlsx_bytes, row_from=rf or None, row_to=rt or None)
+                res = parse_xlsx_bytes(xlsx_bytes, row_from=rf or None, row_to=rt or None, aggregator=agg)
                 if res.get("restored"):
                     with STATE.lock:
+                        STATE.aggregator = res.get("aggregator") or "ozon"
                         STATE.items = res["items"]
                         STATE.orig_rows_meta = res["orig_meta"]
                         STATE.orig_col_count = res["orig_cols"]
                         STATE.running = False
                         STATE.total = len(STATE.items)
                         STATE.done = STATE.total
-                    self._send_json({"restored": True, "items": STATE.items})
+                    self._send_json({"restored": True, "aggregator": STATE.aggregator, "items": STATE.items})
                 else:
                     rows = res["rows"]
                     with STATE.lock:
                         STATE.orig_rows_meta = res["orig_meta"]
                         STATE.orig_col_count = res["orig_cols"]
-                    lines = [
-                        (f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}\t{r['ozon_url']}" if r.get("ozon_url") else f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}").rstrip("\t")
-                        for r in rows
-                    ]
+                    if agg == "booking":
+                        lines = [f"{r.get('mid', '')}\t{r.get('ext_id', '')}".strip("\t") for r in rows]
+                    else:
+                        lines = [
+                            (f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}\t{r['ozon_url']}" if r.get("ozon_url") else f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}").rstrip("\t")
+                            for r in rows
+                        ]
                     self._send_json({"rows": rows, "text": "\n".join(lines)})
             except Exception as e:
                 self._send_json({"error": str(e)}, 400)
@@ -1313,12 +1462,16 @@ class Handler(BaseHTTPRequestHandler):
                     xlsx_bytes = STATE.engine.fetch_google_sheet_via_browser(sheet_url)
                 rf = payload.get("row_from") or None
                 rt = payload.get("row_to") or None
-                res = parse_xlsx_bytes(xlsx_bytes, row_from=rf, row_to=rt)
+                agg = payload.get("aggregator") or "ozon"
+                res = parse_xlsx_bytes(xlsx_bytes, row_from=rf, row_to=rt, aggregator=agg)
                 rows = res.get("rows") or []
                 with STATE.lock:
                     STATE.orig_rows_meta = res.get("orig_meta") or {}
                     STATE.orig_col_count = res.get("orig_cols") or 5
-                lines = [
+                if agg == "booking":
+                    lines = [f"{r.get('mid', '')}\t{r.get('ext_id', '')}".strip("\t") for r in rows]
+                else:
+                    lines = [
                         (f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}\t{r['ozon_url']}" if r.get("ozon_url") else f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}").rstrip("\t")
                         for r in rows
                     ]
@@ -1327,7 +1480,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(e)}, 400)
 
         elif parsed.path == "/api/start":
-            STATE.start_batch(raw_text=payload.get("raw", ""), pre_rows=payload.get("rows"))
+            STATE.start_batch(raw_text=payload.get("raw", ""), pre_rows=payload.get("rows"), aggregator=payload.get("aggregator", "ozon"))
             self._send_json({"ok": True})
 
         elif parsed.path == "/api/stop":
@@ -1349,6 +1502,22 @@ class Handler(BaseHTTPRequestHandler):
                 if 0 <= idx < len(STATE.items):
                     STATE.items[idx]["decision"] = payload["decision"]
             self._send_json({"ok": True})
+
+        elif parsed.path == "/api/toggle_flag":
+            idx = int(payload["idx"])
+            flag = str(payload.get("flag") or "")
+            with STATE.lock:
+                if 0 <= idx < len(STATE.items) and flag in ("addr", "name"):
+                    fl = list(STATE.items[idx].get("flags") or [])
+                    if flag in fl:
+                        fl.remove(flag)
+                    else:
+                        fl.append(flag)
+                    STATE.items[idx]["flags"] = fl
+                    res_flags = fl
+                else:
+                    res_flags = []
+            self._send_json({"flags": res_flags})
 
         elif parsed.path == "/api/pick_cand":
             idx = int(payload["idx"])
@@ -1424,30 +1593,54 @@ class Handler(BaseHTTPRequestHandler):
             url = (payload.get("url") or "").strip()
             with STATE.lock:
                 item = STATE.items[idx] if 0 <= idx < len(STATE.items) else None
+                agg = (item.get("aggregator") if item else None) or STATE.aggregator
             if not item:
                 self._send_json({"error": "Строка не найдена"}, 404)
                 return
-            clean_oz = STATE.engine.browser._clean_ozon_url(url) or url
-            if not clean_oz:
-                self._send_json({"error": "Пустая ссылка"}, 400)
-                return
-            cached = STATE.engine.cache.get_ozon_page(clean_oz.split("?")[0])
-            if cached:
-                det = dict(cached)
-                det["url"] = clean_oz
+            if agg == "booking":
+                if url.isdigit():
+                    det = STATE.engine.run_in_browser_thread(
+                        extract_booking_by_external_id, STATE.engine.browser, url, cache=STATE.engine.cache
+                    )
+                    if not det:
+                        self._send_json({"error": "Отель Booking не найден по этому external_id"}, 404)
+                        return
+                else:
+                    clean_bk = _clean_booking_url(url) or url
+                    cached = STATE.engine.cache.get_ozon_page(f"booking_url:{clean_bk}")
+                    if cached:
+                        det = dict(cached)
+                    else:
+                        prev_oz = item.get("ozon") or {}
+                        det = {
+                            "url": clean_bk,
+                            "name": prev_oz.get("name", "") if prev_oz.get("url") == clean_bk else "",
+                            "address": prev_oz.get("address", "") if prev_oz.get("url") == clean_bk else "",
+                            "images": [],
+                            "metrics": {},
+                        }
             else:
-                prev_oz = item.get("ozon") or {}
-                det = {
-                    "url": clean_oz,
-                    "name": prev_oz.get("name", "") if prev_oz.get("url") == clean_oz else "",
-                    "address": prev_oz.get("address", "") if prev_oz.get("url") == clean_oz else "",
-                    "images": [],
-                    "metrics": {},
-                }
+                clean_oz = STATE.engine.browser._clean_ozon_url(url) or url
+                if not clean_oz:
+                    self._send_json({"error": "Пустая ссылка"}, 400)
+                    return
+                cached = STATE.engine.cache.get_ozon_page(clean_oz.split("?")[0])
+                if cached:
+                    det = dict(cached)
+                    det["url"] = clean_oz
+                else:
+                    prev_oz = item.get("ozon") or {}
+                    det = {
+                        "url": clean_oz,
+                        "name": prev_oz.get("name", "") if prev_oz.get("url") == clean_oz else "",
+                        "address": prev_oz.get("address", "") if prev_oz.get("url") == clean_oz else "",
+                        "images": [],
+                        "metrics": {},
+                    }
             with STATE.lock:
                 STATE.items[idx]["ozon"] = det
                 STATE.items[idx]["ozon_photo_offset"] = 0
-                STATE.items[idx]["decision"] = "ok"
+                STATE.items[idx]["decision"] = "pending"
                 STATE.items[idx]["alerts"] = []
                 STATE.items[idx]["risk"] = 0
                 updated = STATE.items[idx]
