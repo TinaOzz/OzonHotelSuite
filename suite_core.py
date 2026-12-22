@@ -21,6 +21,12 @@ from booking_core import (
     _clean_booking_url,
     extract_booking_by_external_id,
     extract_booking_page_details,
+    search_booking_via_mailru,
+)
+from trip_core import (
+    _build_trip_detail_url,
+    extract_trip_page_details,
+    search_trip_via_mailru,
 )
 from hotel_matcher_ozon import (
     BrowserOzonSearcher,
@@ -206,6 +212,7 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None, aggregator="ozon"):
         o_u = ""
         z_u = ""
         bk_u = ""
+        tr_u = ""
         mid_v = ""
         ext_v = ""
         slug_v = ""
@@ -218,7 +225,7 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None, aggregator="ozon"):
             cell = ws.cell(r, c)
             hl = extract_cell_url(cell) or ""
             val = str(cell.value if cell.value is not None else "").strip()
-            if not hl and val and "ostrovok" not in val.lower() and c == col_ostr:
+            if not hl and val and "http" not in val.lower() and not val.isdigit():
                 if ws_f is None:
                     wb_f = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
                     ws_f = wb_f[ws.title] if ws.title in wb_f.sheetnames else wb_f.active
@@ -252,7 +259,9 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None, aggregator="ozon"):
                 z_u = cand
             elif not bk_u and "booking.com/hotel" in cand.lower():
                 bk_u = cand
-            elif not mid_v and val.isdigit() and 4 <= len(val) <= 10:
+            elif not tr_u and "trip.com/hotels" in cand.lower():
+                tr_u = cand
+            elif not mid_v and not (o_u and re.search(r"(?:mid|hotel_id=)\d+", o_u, re.I)) and val.isdigit() and 4 <= len(val) <= 10:
                 mid_v = val
             elif aggregator == "booking" and not ext_v and val.isdigit() and 3 <= len(val) <= 12 and c != col_mid:
                 ext_v = val
@@ -285,6 +294,7 @@ def parse_xlsx_bytes(xlsx_bytes, row_from=None, row_to=None, aggregator="ozon"):
             "slug": slug_clean,
             "ozon_url": z_u,
             "booking_url": bk_u,
+            "trip_url": tr_u,
             "our_hotel_name": our_name_v,
             "city_en": city_en_v,
         })
@@ -499,6 +509,52 @@ class SuiteEngine:
         row_item["mid"] = mid_f or mid
         row_item["slug"] = slug_f or slug
 
+        m_ostr_geo = re.search(r"/hotel/([^/]+)/([^/]+)/mid\d+", ostr_data.get("url") or "", re.I)
+        ostr_country_en = m_ostr_geo.group(1).replace("_", " ").replace("-", " ").title() if m_ostr_geo else ""
+        ostr_city_en = m_ostr_geo.group(2).replace("_", " ").replace("-", " ").title() if m_ostr_geo else ""
+        if ostr_country_en and not row_item.get("country_en"):
+            row_item["country_en"] = ostr_country_en
+        if ostr_city_en and not row_item.get("city_en"):
+            row_item["city_en"] = ostr_city_en
+
+        def _eval_booking_det(det_obj, strict_fallback=False):
+            metrics = self.compare_pair_metrics(ostr_data, det_obj)
+            name_sim = compare_names(ostr_data.get("name", ""), det_obj.get("name", ""))
+            addr_sim_f = metrics["addr_sim"] / 100.0
+            photo_sim_f = metrics["photo_sim"] / 100.0
+            dist_m = metrics["dist_m"]
+
+            ostr_city = normalize_text(ostr_data.get("city", ""))
+            cand_addr = normalize_text(det_obj.get("address", ""))
+            city_ok = (not ostr_city) or (ostr_city in cand_addr) or (transliterate(ostr_city) in transliterate(cand_addr)) or (addr_sim_f >= 0.45)
+
+            is_match = False
+            if strict_fallback:
+                # Строгий резервный поиск: тот же город (или <= 500 м), совпадение по названию + фото + адресу/карте (номер дома не блокирует)
+                dist_ok = (dist_m <= 500) if (dist_m is not None) else city_ok
+                if dist_ok and city_ok:
+                    if photo_sim_f >= 0.72 and name_sim >= 0.55 and (addr_sim_f >= 0.35 or (dist_m is not None and dist_m <= 500)):
+                        is_match = True
+                    elif name_sim >= 0.72 and addr_sim_f >= 0.45 and photo_sim_f >= 0.55:
+                        is_match = True
+                    elif photo_sim_f >= 0.78 and addr_sim_f >= 0.45 and name_sim >= 0.40:
+                        is_match = True
+            else:
+                if (dist_m is None or dist_m <= 500) and city_ok:
+                    if photo_sim_f >= 0.72 and (name_sim >= 0.45 or (dist_m is not None and dist_m <= 250)):
+                        is_match = True
+                    elif name_sim >= 0.78 and (dist_m is not None and dist_m <= 200):
+                        is_match = True
+                    elif dist_m is not None and dist_m <= 120 and (name_sim >= 0.55 or photo_sim_f >= 0.62):
+                        is_match = True
+
+            geo_score = 1.0 if (dist_m is not None and dist_m <= 120) else (0.75 if (dist_m is not None and dist_m <= 500) else 0.0)
+            score = round(max(photo_sim_f, 0.5 * name_sim + 0.5 * max(addr_sim_f, geo_score)) * 100)
+            metrics["score"] = min(100, score)
+            metrics["is_match"] = is_match
+            det_obj["metrics"] = metrics
+            return metrics
+
         if booking_url and "booking.com" in booking_url.lower():
             bk_det = self.run_in_browser_thread(
                 extract_booking_page_details, self.browser, booking_url, external_id=ext_id, cache=self.cache
@@ -510,49 +566,93 @@ class SuiteEngine:
         else:
             bk_det = None
 
+        cands = []
+        seen_urls = set()
+        primary_matched = False
+        if bk_det:
+            seen_urls.add(bk_det.get("url", ""))
+            m_prim = _eval_booking_det(bk_det, strict_fallback=False)
+            cands.append(bk_det)
+            primary_matched = bool(m_prim.get("is_match"))
+
+        # ТОЛЬКО если по external_id не совпало — ищем строго подходящий вариант (название + фото + адрес <= 500м)
+        searched_alt = False
+        if not primary_matched:
+            alt_raw = self.run_in_browser_thread(
+                search_booking_via_mailru,
+                self.browser,
+                ostr_data.get("name", ""),
+                city=ostr_data.get("city", ""),
+                address=ostr_data.get("address", ""),
+                seen=seen_urls,
+            )
+            for ac in (alt_raw or [])[:3]:
+                au = ac.get("url", "")
+                if not au or au in seen_urls:
+                    continue
+                seen_urls.add(au)
+                alt_det = self.run_in_browser_thread(
+                    extract_booking_page_details, self.browser, au, external_id="", cache=self.cache
+                )
+                if alt_det:
+                    m_alt = _eval_booking_det(alt_det, strict_fallback=True)
+                    d_m = m_alt.get("dist_m")
+                    o_city = normalize_text(ostr_data.get("city", ""))
+                    c_addr = normalize_text(alt_det.get("address", ""))
+                    c_ok = (not o_city) or (o_city in c_addr) or (transliterate(o_city) in transliterate(c_addr)) or (m_alt.get("addr_sim", 0) >= 40)
+                    # Оставляем кандидатов в том же городе и не дальше 500 м (чтобы не подмешивать чужие города)
+                    if c_ok and (d_m is None or d_m <= 500):
+                        alt_det["source"] = "booking_search_alt"
+                        cands.append(alt_det)
+                        searched_alt = True
+                        if m_alt.get("is_match") and m_alt.get("score", 0) >= 80:
+                            break
+
+        cands.sort(
+            key=lambda c: (
+                1 if c["metrics"].get("is_match") else 0,
+                c["metrics"].get("score", 0),
+                c["metrics"].get("photo_sim", 0),
+                -int(c["metrics"].get("house_conflict", False)) * 50,
+            ),
+            reverse=True,
+        )
+
+        best = cands[0] if cands else None
+        logger.info(
+            f"[Booking Row {row_item.get('row_num')}] {ostr_data.get('name')} ({ostr_data.get('city')}) | ext_id={ext_id} | cands={len(cands)} | matched={bool(best and best['metrics'].get('is_match'))} | url={best.get('url') if best else ''}"
+        )
         alerts = []
         risk = 0
-        if not bk_det:
-            alerts.append("Отель Booking не найден по external_id" if ext_id else "Не указан external_id Booking")
+        if not best:
+            alerts.append("Не найден по external_id и точному поиску (<= 500 м)" if ext_id else "Не указан external_id Booking")
             risk = 3
             status = "not_found"
         else:
-            metrics = self.compare_pair_metrics(ostr_data, bk_det)
-            name_sim = compare_names(ostr_data.get("name", ""), bk_det.get("name", ""))
-            addr_sim_f = metrics["addr_sim"] / 100.0
-            photo_sim_f = metrics["photo_sim"] / 100.0
-            dist_m = metrics["dist_m"]
-
-            is_match = False
-            if not metrics["house_conflict"] and not metrics["unit_conflict"]:
-                if photo_sim_f >= 0.72 and (name_sim >= 0.45 or (dist_m is not None and dist_m <= 250)):
-                    is_match = True
-                elif name_sim >= 0.78 and (dist_m is not None and dist_m <= 200):
-                    is_match = True
-                elif dist_m is not None and dist_m <= 120 and (name_sim >= 0.55 or photo_sim_f >= 0.62):
-                    is_match = True
-
-            geo_score = 1.0 if (dist_m is not None and dist_m <= 120) else (0.75 if (dist_m is not None and dist_m <= 300) else 0.0)
-            score = round(max(photo_sim_f, 0.5 * name_sim + 0.5 * max(addr_sim_f, geo_score)) * 100)
-            metrics["score"] = min(100, score)
-            metrics["is_match"] = is_match
-
+            metrics = best["metrics"]
+            is_match = bool(metrics.get("is_match"))
+            dist_m = metrics.get("dist_m")
+            if not primary_matched and best.get("source") == "booking_search_alt":
+                alerts.append("По external_id не совпал — найден другой вариант")
+                risk = max(risk, 1)
+            elif not is_match:
+                alerts.append("По external_id отель другой (замена не найдена)")
+                risk = max(risk, 3)
             if metrics["house_conflict"]:
-                alerts.append("Конфликт номера дома!")
-                risk = max(risk, 3)
+                alerts.append("Отличается номер дома")
+                risk = max(risk, 1)
             if metrics["unit_conflict"]:
-                alerts.append("Конфликт номера квартиры/корпуса!")
-                risk = max(risk, 3)
-            if dist_m is not None and dist_m > 350:
+                alerts.append("Отличается номер квартиры/корпуса")
+                risk = max(risk, 1)
+            if dist_m is not None and dist_m > 500:
                 alerts.append(f"Далеко по карте: {dist_m} м")
-                risk = max(risk, 2)
-            if bk_det.get("images") and ostr_data.get("images") and metrics["photo_sim"] < 65:
+                risk = max(risk, 3)
+            if best.get("images") and ostr_data.get("images") and metrics["photo_sim"] < 65:
                 alerts.append(f"Низкое сходство фото: {metrics['photo_sim']}%")
                 risk = max(risk, 2)
             if not is_match and risk < 2:
                 alerts.append("Нужна проверка пары")
                 risk = 2
-            bk_det["metrics"] = metrics
             status = "matched" if (is_match and risk == 0) else "warn"
 
         return {
@@ -563,8 +663,155 @@ class SuiteEngine:
             "risk": risk,
             "alerts": alerts,
             "ostr": ostr_data,
-            "ozon": bk_det,
-            "candidates": [],
+            "ozon": best,
+            "candidates": cands if len(cands) > 1 else [],
+            "decision": "pending",
+            "ostr_photo_offset": 0,
+            "ozon_photo_offset": 0,
+        }
+
+    def process_trip_row(self, row_item):
+        ostr_url = (row_item.get("ostr_url") or "").strip()
+        trip_url = (row_item.get("trip_url") or "").strip()
+        mid = (row_item.get("mid") or "").strip()
+        slug = (row_item.get("slug") or "").strip()
+
+        ostr_raw = self.ostr.fetch_hotel_data(ostr_url, mid=mid or None, slug=slug or None)
+        ostr_data = self._format_ostr(ostr_raw, ostr_url, mid=mid)
+
+        if not ostr_data or not ostr_data.get("name"):
+            return {
+                **row_item,
+                "aggregator": "trip",
+                "mode": "pair" if trip_url else "search",
+                "status": "error",
+                "risk": 3,
+                "alerts": ["Островок не загрузился или 404"],
+                "ostr": ostr_data or {"url": ostr_url, "name": "Ошибка загрузки", "address": "", "images": []},
+                "ozon": None,
+                "candidates": [],
+                "decision": "pending",
+                "ostr_photo_offset": 0,
+                "ozon_photo_offset": 0,
+            }
+
+        _, mid_f, slug_f = extract_mid_and_slug(ostr_data.get("url") or ostr_url, mid, slug)
+        row_item["mid"] = mid_f or mid
+        row_item["slug"] = slug_f or slug
+
+        m_ostr_geo = re.search(r"/hotel/([^/]+)/([^/]+)/mid\d+", ostr_data.get("url") or "", re.I)
+        ostr_country_en = m_ostr_geo.group(1).replace("_", " ").replace("-", " ").title() if m_ostr_geo else ""
+        ostr_city_en = m_ostr_geo.group(2).replace("_", " ").replace("-", " ").title() if m_ostr_geo else ""
+        if ostr_country_en and not row_item.get("country_en"):
+            row_item["country_en"] = ostr_country_en
+        if ostr_city_en and not row_item.get("city_en"):
+            row_item["city_en"] = ostr_city_en
+
+        def _eval_trip_det(det_obj):
+            metrics = self.compare_pair_metrics(ostr_data, det_obj)
+            name_sim = compare_names(ostr_data.get("name", ""), det_obj.get("name", ""))
+            addr_sim_f = metrics["addr_sim"] / 100.0
+            photo_sim_f = metrics["photo_sim"] / 100.0
+            dist_m = metrics["dist_m"]
+
+            ostr_city = normalize_text(ostr_data.get("city", ""))
+            cand_addr = normalize_text(det_obj.get("address", ""))
+            city_ok = (not ostr_city) or (ostr_city in cand_addr) or (transliterate(ostr_city) in transliterate(cand_addr)) or (addr_sim_f >= 0.40)
+
+            is_match = False
+            if city_ok and (dist_m is None or dist_m <= 500):
+                if photo_sim_f >= 0.72 and (name_sim >= 0.50 or addr_sim_f >= 0.40):
+                    is_match = True
+                elif name_sim >= 0.75 and (addr_sim_f >= 0.40 or photo_sim_f >= 0.55):
+                    is_match = True
+                elif dist_m is not None and dist_m <= 150 and (name_sim >= 0.55 or photo_sim_f >= 0.65):
+                    is_match = True
+
+            geo_score = 1.0 if (dist_m is not None and dist_m <= 150) else (0.75 if (dist_m is not None and dist_m <= 500) else 0.0)
+            score = round(max(photo_sim_f, 0.5 * name_sim + 0.5 * max(addr_sim_f, geo_score)) * 100)
+            metrics["score"] = min(100, score)
+            metrics["is_match"] = is_match
+            det_obj["metrics"] = metrics
+            return metrics
+
+        cands = []
+        seen_urls = set()
+        if trip_url and "trip.com" in trip_url.lower():
+            tr_det = self.run_in_browser_thread(
+                extract_trip_page_details, self.browser, trip_url, cache=self.cache
+            )
+            if tr_det:
+                _eval_trip_det(tr_det)
+                cands.append(tr_det)
+        else:
+            raw_cands = self.run_in_browser_thread(
+                search_trip_via_mailru,
+                self.browser,
+                ostr_data.get("name", ""),
+                city=ostr_data.get("city", ""),
+                address=ostr_data.get("address", ""),
+                seen=seen_urls,
+            )
+            for rc in (raw_cands or [])[:3]:
+                cu = rc.get("url", "")
+                if not cu or cu in seen_urls:
+                    continue
+                seen_urls.add(cu)
+                det = self.run_in_browser_thread(
+                    extract_trip_page_details, self.browser, cu, cache=self.cache
+                )
+                if det:
+                    m = _eval_trip_det(det)
+                    cands.append(det)
+                    if m.get("is_match") and m.get("score", 0) >= 80:
+                        break
+
+        cands.sort(
+            key=lambda c: (
+                1 if c["metrics"].get("is_match") else 0,
+                c["metrics"].get("score", 0),
+                c["metrics"].get("photo_sim", 0),
+            ),
+            reverse=True,
+        )
+
+        best = cands[0] if cands else None
+        logger.info(
+            f"[Trip Row {row_item.get('row_num')}] {ostr_data.get('name')} ({ostr_data.get('city')}) | cands={len(cands)} | matched={bool(best and best['metrics'].get('is_match'))} | url={best.get('url') if best else ''}"
+        )
+        alerts = []
+        risk = 0
+        if not best:
+            alerts.append("Нет на Trip.com (кандидаты не найдены)")
+            risk = 1
+            status = "not_found"
+        else:
+            metrics = best["metrics"]
+            is_match = bool(metrics.get("is_match"))
+            if not best.get("cityId") or not best.get("hotelId"):
+                alerts.append("Нет cityId или hotelId в ссылке Trip.com")
+                risk = max(risk, 2)
+            if metrics.get("dist_m") is not None and metrics["dist_m"] > 500:
+                alerts.append(f"Далеко по карте: {metrics['dist_m']} м")
+                risk = max(risk, 2)
+            if best.get("images") and ostr_data.get("images") and metrics["photo_sim"] < 65:
+                alerts.append(f"Низкое сходство фото: {metrics['photo_sim']}%")
+                risk = max(risk, 2)
+            if not is_match and risk < 2:
+                alerts.append(f"Кандидаты ({len(cands)}), нужна проверка")
+                risk = 2
+            status = "matched" if (is_match and risk == 0) else ("found_cand" if not is_match else "warn")
+
+        return {
+            **row_item,
+            "aggregator": "trip",
+            "mode": "pair" if trip_url else "search",
+            "status": status,
+            "risk": risk,
+            "alerts": alerts,
+            "ostr": ostr_data,
+            "ozon": best,
+            "candidates": cands,
             "decision": "pending",
             "ostr_photo_offset": 0,
             "ozon_photo_offset": 0,
@@ -573,6 +820,8 @@ class SuiteEngine:
     def process_row(self, row_item):
         if row_item.get("aggregator") == "booking":
             return self.process_booking_row(row_item)
+        if row_item.get("aggregator") == "trip":
+            return self.process_trip_row(row_item)
         ostr_url = (row_item.get("ostr_url") or "").strip()
         ozon_url = (row_item.get("ozon_url") or "").strip()
         mid = (row_item.get("mid") or "").strip()
@@ -600,6 +849,14 @@ class SuiteEngine:
         _, mid_f, slug_f = extract_mid_and_slug(ostr_data.get("url") or ostr_url, mid, slug)
         row_item["mid"] = mid_f or mid
         row_item["slug"] = slug_f or slug
+
+        m_ostr_geo = re.search(r"/hotel/([^/]+)/([^/]+)/mid\d+", ostr_data.get("url") or "", re.I)
+        ostr_country_en = m_ostr_geo.group(1).replace("_", " ").replace("-", " ").title() if m_ostr_geo else ""
+        ostr_city_en = m_ostr_geo.group(2).replace("_", " ").replace("-", " ").title() if m_ostr_geo else ""
+        if ostr_country_en and not row_item.get("country_en"):
+            row_item["country_en"] = ostr_country_en
+        if ostr_city_en and not row_item.get("city_en"):
+            row_item["city_en"] = ostr_city_en
 
         # РЕЖИМ 1: Есть ссылка на Ozon -> сверка пары через MatchEngineOzon
         if ozon_url and "ozon.ru" in ozon_url.lower():

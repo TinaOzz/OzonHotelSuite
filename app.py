@@ -22,6 +22,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 from booking_core import _clean_booking_url, extract_booking_by_external_id
+from trip_core import _build_trip_detail_url, extract_trip_page_details
 from hotel_matcher_ozon import _is_safe_public_url, translate_city_en
 import requests as _req_proxy
 from suite_core import (
@@ -38,7 +39,7 @@ UI_HTML = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="UTF-8">
-<title>OzonHotelSuite • Матчинг и Сверка пар (Ostrovok ↔ Ozon)</title>
+<title>HotelMatcherSuite • Матчинг и Сверка пар</title>
 <style>
   :root {
     --bg: #0f172a;
@@ -350,6 +351,11 @@ UI_HTML = r"""<!DOCTYPE html>
     background: rgba(0, 53, 128, 0.32);
     box-shadow: 0 0 0 1px rgba(0, 108, 228, 0.4);
   }
+  .agg-card.active-trip {
+    border-color: #287dfa;
+    background: rgba(40, 125, 250, 0.18);
+    box-shadow: 0 0 0 1px rgba(40, 125, 250, 0.4);
+  }
   .agg-title { font-size: 13.5px; font-weight: 700; line-height: 1.15; }
   .agg-sub { font-size: 11px; color: var(--muted); line-height: 1.2; }
 </style>
@@ -358,7 +364,7 @@ UI_HTML = r"""<!DOCTYPE html>
 
 <div class="topbar">
   <div class="brand">
-    <span>OzonHotelSuite</span>
+    <span>HotelMatcherSuite</span>
     <span class="pill">Матчер + Сверщик • до 15 фото • Google Таблицы</span>
   </div>
   <div class="controls">
@@ -369,14 +375,11 @@ UI_HTML = r"""<!DOCTYPE html>
       <option value="matched">Только ✅ Матч</option>
       <option value="addr">Только 📍 Адрес</option>
       <option value="name">Только 🏷 Название</option>
+      <option value="rebrand">Только 🔄 Ребрендинг</option>
       <option value="err">Только ❌ CRM</option>
     </select>
-    <label class="btn btn-blue" style="cursor:pointer;">
-      📂 Открыть отработанный Excel
-      <input type="file" id="xlsxOpenTop" accept=".xlsx" style="display:none" onchange="uploadXlsx(this)">
-    </label>
-    <button class="btn btn-blue" onclick="copyForWorkSheet()" title="Копирует: url ozon | (пропуск comment) | hotel name | FullAddress">📋 Копировать под таблицу</button>
-    <button class="btn btn-blue" onclick="openCopyModal()">📋 Копировать поля...</button>
+    <button class="btn btn-blue" id="btnCopyBkIds" style="display:none" onclick="copyBookingIds()" title="Копирует 1 столбец актуальных external_id для Booking">📋 Копировать ID</button>
+    <button class="btn btn-blue" onclick="copyForWorkSheet()" title="Копирует под рабочую таблицу с пропуском колонки комментария">📋 Копировать под таблицу</button>
     <button class="btn btn-blue" onclick="exportExcel()">📊 Скачать Excel отчёт</button>
     <button class="btn btn-red" onclick="shutdownApp()">⏻ Закрыть</button>
   </div>
@@ -408,6 +411,17 @@ UI_HTML = r"""<!DOCTYPE html>
           <div class="agg-sub">master_id ↔ external_id (по кодам)</div>
         </div>
       </button>
+      <button type="button" class="agg-card" id="aggBtn_trip" onclick="setAggregator('trip')">
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#287DFA"/>
+          <text x="6.5" y="22.5" fill="#FFFFFF" font-family="Segoe UI, Arial, sans-serif" font-weight="800" font-size="18">T</text>
+          <circle cx="23" cy="21" r="2.5" fill="#FFB400"/>
+        </svg>
+        <div>
+          <div class="agg-title">Trip.com</div>
+          <div class="agg-sub">Островок ↔ Trip.com (поиск и сверка)</div>
+        </div>
+      </button>
     </div>
 
     <div class="gsheet-row">
@@ -427,7 +441,7 @@ UI_HTML = r"""<!DOCTYPE html>
     <div id="pasteHint" style="font-size:12.5px;color:var(--muted);margin-bottom:6px;">
       Или вставьте строки через <b>Ctrl+V</b> из Excel / Google Таблиц (ссылка на Островок, MID, Slug, опционально ссылка на Ozon):
     </div>
-    <textarea id="pasteInput" oninput="PENDING_ROWS=null" placeholder="https://ostrovok.ru/hotel/.../mid10135097/&#9;10135097&#9;hotel-slug&#10;https://ostrovok.ru/hotel/.../mid13366593/&#9;Нет на Ozon"></textarea>
+    <textarea id="pasteInput" oninput="PENDING_ROWS=null" onpaste="handlePasteWithLinks(event)" placeholder="https://ostrovok.ru/hotel/.../mid10135097/&#9;10135097&#9;hotel-slug&#10;https://ostrovok.ru/hotel/.../mid13366593/&#9;Нет на Ozon"></textarea>
 
     <div style="display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap;">
       <button class="btn btn-blue" id="btnStartCheck" onclick="startCheck()">▶ Найти ссылки и сверить пары (до 15 фото)</button>
@@ -450,6 +464,25 @@ UI_HTML = r"""<!DOCTYPE html>
 
 <div class="lightbox" id="lightbox" onclick="this.classList.remove('open')">
   <img id="lightboxImg" src="">
+</div>
+
+<div class="modal-bg" id="doneModal" onclick="if(event.target===this) closeDoneModal()">
+  <div class="modal-box" style="max-width:520px;border-color:#2563eb;box-shadow:0 12px 36px rgba(0,0,0,0.55);">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span style="display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:8px;background:rgba(37,99,235,0.2);color:#60a5fa;font-size:17px;">✓</span>
+        <div>
+          <div style="font-size:16px;font-weight:700;color:#f1f5f9;">Обработка завершена</div>
+          <div style="font-size:12px;color:#94a3b8;" id="doneSub">Все строки проверены</div>
+        </div>
+      </div>
+      <button class="btn btn-sm" onclick="closeDoneModal()">✕</button>
+    </div>
+    <div id="doneStatsGrid" style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:14px;"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+      <button class="btn btn-green" onclick="closeDoneModal()">Готово</button>
+    </div>
+  </div>
 </div>
 
 <div class="modal-bg" id="copyModal" onclick="if(event.target===this) closeCopyModal()">
@@ -503,22 +536,70 @@ let POLL = null;
 let PAGE = 1;
 let PAGE_SIZE = 50;
 let LAST_CARD_KEYS = {};
+let WAS_RUNNING = false;
+
+function openDoneModal() {
+  const total = ITEMS.length;
+  const matched = ITEMS.filter(x => x.status === 'matched' || x.decision === 'ok').length;
+  const warn = ITEMS.filter(x => (!x.decision || x.decision === 'pending') && ((x.risk || 0) >= 2 || x.status === 'not_found' || x.status === 'found_cand')).length;
+  const notFound = ITEMS.filter(x => x.status === 'not_found' || x.decision === 'not_found').length;
+  const sub = document.getElementById('doneSub');
+  const aggTitle = CURRENT_AGGREGATOR === 'booking' ? 'Booking.com' : (CURRENT_AGGREGATOR === 'trip' ? 'Trip.com' : 'Ozon Travel');
+  if (sub) sub.textContent = `Режим: ${aggTitle} • Обработано ${total} строк`;
+  const grid = document.getElementById('doneStatsGrid');
+  if (grid) {
+    grid.innerHTML = `
+      <div style="background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+        <div style="font-size:11.5px;color:var(--muted);">Всего строк</div>
+        <div style="font-size:20px;font-weight:700;color:#f1f5f9;">${total}</div>
+      </div>
+      <div style="background:var(--card2);border:1px solid rgba(22,163,74,0.4);border-radius:8px;padding:10px 12px;">
+        <div style="font-size:11.5px;color:var(--muted);">✅ Совпало / Матч</div>
+        <div style="font-size:20px;font-weight:700;color:#4ade80;">${matched}</div>
+      </div>
+      <div style="background:var(--card2);border:1px solid rgba(217,119,6,0.4);border-radius:8px;padding:10px 12px;">
+        <div style="font-size:11.5px;color:var(--muted);">⚠️ Требуют проверки</div>
+        <div style="font-size:20px;font-weight:700;color:#fbbf24;">${warn}</div>
+      </div>
+      <div style="background:var(--card2);border:1px solid rgba(220,38,38,0.4);border-radius:8px;padding:10px 12px;">
+        <div style="font-size:11.5px;color:var(--muted);">🚫 Не найдено</div>
+        <div style="font-size:20px;font-weight:700;color:#f87171;">${notFound}</div>
+      </div>
+    `;
+  }
+  const m = document.getElementById('doneModal');
+  if (m) m.classList.add('open');
+}
+
+function closeDoneModal() {
+  const m = document.getElementById('doneModal');
+  if (m) m.classList.remove('open');
+}
 
 function setAggregator(agg) {
-  CURRENT_AGGREGATOR = (agg === 'booking') ? 'booking' : 'ozon';
+  CURRENT_AGGREGATOR = (agg === 'booking' || agg === 'trip') ? agg : 'ozon';
   const ozBtn = document.getElementById('aggBtn_ozon');
   const bkBtn = document.getElementById('aggBtn_booking');
+  const trBtn = document.getElementById('aggBtn_trip');
   if (ozBtn) ozBtn.className = 'agg-card' + (CURRENT_AGGREGATOR === 'ozon' ? ' active-ozon' : '');
   if (bkBtn) bkBtn.className = 'agg-card' + (CURRENT_AGGREGATOR === 'booking' ? ' active-booking' : '');
+  if (trBtn) trBtn.className = 'agg-card' + (CURRENT_AGGREGATOR === 'trip' ? ' active-trip' : '');
   const hint = document.getElementById('pasteHint');
   const inp = document.getElementById('pasteInput');
   const btn = document.getElementById('btnStartCheck');
   const gbtn = document.getElementById('btnLoadGsheet');
+  const idbtn = document.getElementById('btnCopyBkIds');
+  if (idbtn) idbtn.style.display = (CURRENT_AGGREGATOR === 'booking') ? 'inline-flex' : 'none';
   if (CURRENT_AGGREGATOR === 'booking') {
     if (hint) hint.innerHTML = 'Или вставьте строки через <b>Ctrl+V</b> из Excel / Google Таблиц (<b>master_id</b> Островка и <b>external_id</b> Booking — два столбика):';
     if (inp) inp.placeholder = 'master_id\texternal_id\n7547854\t26240\n7619094\t462680';
     if (btn) btn.textContent = '▶ Найти и сверить Островок ↔ Booking (до 15 фото)';
     if (gbtn) gbtn.textContent = '📥 Подтянуть (master_id, external_id)';
+  } else if (CURRENT_AGGREGATOR === 'trip') {
+    if (hint) hint.innerHTML = 'Или вставьте строки через <b>Ctrl+V</b> из Excel / Google Таблиц (ссылки на Островок или гиперссылки «Открыть отель», MID):';
+    if (inp) inp.placeholder = 'https://ostrovok.ru/hotel/.../mid10135097/\n10135097';
+    if (btn) btn.textContent = '▶ Найти ссылки и сверить Островок ↔ Trip.com (до 15 фото)';
+    if (gbtn) gbtn.textContent = '📥 Подтянуть (ссылка, MID, Slug)';
   } else {
     if (hint) hint.innerHTML = 'Или вставьте строки через <b>Ctrl+V</b> из Excel / Google Таблиц (ссылка на Островок, MID, Slug, опционально ссылка на Ozon):';
     if (inp) inp.placeholder = 'https://ostrovok.ru/hotel/.../mid10135097/\t10135097\thotel-slug\nhttps://ostrovok.ru/hotel/.../mid13366593/\tНет на Ozon';
@@ -535,6 +616,44 @@ function zoomImg(src) {
 
 function esc(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function handlePasteWithLinks(e) {
+  const cd = e.clipboardData || window.clipboardData;
+  if (!cd) return;
+  const html = cd.getData('text/html');
+  if (!html || !html.includes('<a ') || !html.includes('<tr')) return;
+  try {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const trs = Array.from(doc.querySelectorAll('tr'));
+    if (!trs.length) return;
+    const outLines = [];
+    let foundHref = false;
+    trs.forEach(tr => {
+      const cells = Array.from(tr.querySelectorAll('td, th'));
+      if (!cells.length) return;
+      const rowVals = cells.map(td => {
+        const a = td.querySelector('a[href]');
+        const href = a ? (a.getAttribute('href') || '').trim() : '';
+        if (href && /^https?:\/\//i.test(href)) {
+          foundHref = true;
+          return href;
+        }
+        return (td.innerText || td.textContent || '').replace(/[\r\n\t]+/g, ' ').trim();
+      });
+      outLines.push(rowVals.join('\t'));
+    });
+    if (foundHref && outLines.length) {
+      e.preventDefault();
+      const ta = document.getElementById('pasteInput');
+      const start = ta.selectionStart || 0;
+      const end = ta.selectionEnd || 0;
+      const insertTxt = outLines.join('\n');
+      ta.value = ta.value.slice(0, start) + insertTxt + ta.value.slice(end);
+      ta.selectionStart = ta.selectionEnd = start + insertTxt.length;
+      PENDING_ROWS = null;
+    }
+  } catch {}
 }
 
 async function loadGoogleSheet() {
@@ -617,11 +736,20 @@ async function startCheck() {
     alert('Вставьте строки, загрузите .xlsx или подтяните Google Таблицу');
     return;
   }
+  if (CURRENT_AGGREGATOR === 'ozon' && raw && !raw.toLowerCase().includes('ozon.ru') && !raw.toLowerCase().includes('ostrovok.ru')) {
+    const firstLines = raw.split(/\r?\n/).slice(0, 5).filter(Boolean);
+    const looksLikeTwoIds = firstLines.some(ln => /^\s*\d{5,10}[\t\s,;]+\d{3,12}\s*$/.test(ln) || /external_id|external_code/i.test(ln));
+    if (looksLikeTwoIds && confirm('Похоже, вы вставили пару кодов (master_id + external_id для Booking.com), а сверху выбран Ozon Travel. Переключиться на Booking.com?')) {
+      setAggregator('booking');
+      document.getElementById('pasteInput').value = raw;
+    }
+  }
   PAGE = 1;
   LAST_CARD_KEYS = {};
   document.getElementById('btnStop').style.display = 'inline-flex';
   document.getElementById('progWrap').style.display = 'block';
   document.getElementById('statsRow').style.display = 'flex';
+  WAS_RUNNING = true;
   await fetch('/api/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -648,9 +776,14 @@ async function pollState() {
   document.getElementById('statusText').textContent = d.running
     ? `Обработано ${d.done} из ${d.total}: ${d.current || ''}`
     : `Готово: обработано ${d.done} из ${d.total}`;
+  if (d.running) WAS_RUNNING = true;
   if (!d.running) {
     document.getElementById('btnStop').style.display = 'none';
     if (POLL) { clearInterval(POLL); POLL = null; }
+    if (WAS_RUNNING && ITEMS.length > 0) {
+      WAS_RUNNING = false;
+      openDoneModal();
+    }
   }
   renderStats();
   renderList(false);
@@ -662,6 +795,7 @@ function renderStats() {
   const matched = ITEMS.filter(x => x.status === 'matched' || x.decision === 'ok').length;
   const addrDec = ITEMS.filter(x => x.decision === 'addr' || (x.flags || []).includes('addr')).length;
   const nameDec = ITEMS.filter(x => x.decision === 'name' || (x.flags || []).includes('name')).length;
+  const rebrandDec = ITEMS.filter(x => (x.flags || []).includes('rebrand')).length;
   const errDec = ITEMS.filter(x => x.decision === 'err').length;
   document.getElementById('statsChips').innerHTML = `
     <div class="stat">Всего: <b>${total}</b></div>
@@ -669,6 +803,7 @@ function renderStats() {
     <div class="stat">✅ Матч: <b style="color:#4ade80">${matched}</b></div>
     <div class="stat">📍 Адрес: <b style="color:#60a5fa">${addrDec}</b></div>
     <div class="stat">🏷 Название: <b style="color:#c084fc">${nameDec}</b></div>
+    <div class="stat">🔄 Ребрендинг: <b style="color:#38bdf8">${rebrandDec}</b></div>
     <div class="stat">❌ CRM: <b style="color:#f87171">${errDec}</b></div>
   `;
 }
@@ -687,6 +822,8 @@ function getFilteredItems() {
     arr = arr.filter(x => x.it.decision === 'addr' || (x.it.flags || []).includes('addr'));
   } else if (mode === 'name') {
     arr = arr.filter(x => x.it.decision === 'name' || (x.it.flags || []).includes('name'));
+  } else if (mode === 'rebrand') {
+    arr = arr.filter(x => (x.it.flags || []).includes('rebrand'));
   } else if (mode === 'err') {
     arr = arr.filter(x => x.it.decision === 'err');
   }
@@ -766,10 +903,12 @@ function buildCardHtml(it, idx) {
         </button>`).join('')}</div>`
     : '';
 
-  const isBk = (it.aggregator || CURRENT_AGGREGATOR) === 'booking';
-  const partnerLabel = isBk ? 'Booking.com' : 'Ozon Travel';
-  const notFoundLabel = isBk ? 'Нет на Booking' : 'Нет на Озон';
-  const qDomain = isBk ? 'booking.com' : 'ozon.ru/travel';
+  const aggCard = it.aggregator || CURRENT_AGGREGATOR;
+  const isBk = aggCard === 'booking';
+  const isTrip = aggCard === 'trip';
+  const partnerLabel = isBk ? 'Booking.com' : (isTrip ? 'Trip.com' : 'Ozon Travel');
+  const notFoundLabel = isBk ? 'Нет на Booking' : (isTrip ? 'Нет на Trip' : 'Нет на Озон');
+  const qDomain = isBk ? 'booking.com' : (isTrip ? 'ru.trip.com/hotels' : 'ozon.ru/travel');
   const qName = encodeURIComponent((ostr.name || '') + ' ' + (ostr.city || '') + ' ' + qDomain);
   const qMail = `https://go.mail.ru/search?q=${qName}`;
   const qGoogle = `https://www.google.com/search?q=${qName}`;
@@ -785,6 +924,7 @@ function buildCardHtml(it, idx) {
         <button class="btn btn-sm ${it.decision==='ok'?'btn-green':''}" onclick="setDec(${idx}, 'ok')">✅ Матч</button>
         <button class="btn btn-sm ${((it.flags||[]).includes('addr')||it.decision==='addr')?'btn-blue':''}" onclick="toggleFlag(${idx}, 'addr')">📍 Адрес</button>
         <button class="btn btn-sm ${((it.flags||[]).includes('name')||it.decision==='name')?'btn-purple':''}" onclick="toggleFlag(${idx}, 'name')">🏷 Название</button>
+        <button class="btn btn-sm ${(it.flags||[]).includes('rebrand')?'btn-blue':''}" onclick="toggleFlag(${idx}, 'rebrand')">🔄 Ребрендинг</button>
         <button class="btn btn-sm ${it.decision==='err'?'btn-red':''}" onclick="setDec(${idx}, 'err')">❌ CRM</button>
         <button class="btn btn-sm ${it.decision==='not_found'?'btn-amber':''}" onclick="setDec(${idx}, 'not_found')">🚫 ${notFoundLabel}</button>
       </div>
@@ -814,18 +954,18 @@ function buildCardHtml(it, idx) {
           </div>
           <div class="panel-actions">
             ${oz && oz.url ? `<button class="btn btn-sm btn-amber" onclick="swapPhotos(${idx}, 'ozon')" title="Показать следующие 15 фото или обновить">🔄 Смена</button>` : ''}
-            ${oz && oz.url ? `<a class="btn btn-sm btn-blue" href="${esc(oz.url)}" target="_blank" rel="noopener">Перейти на ${isBk ? 'Booking' : 'Ozon'} ↗</a>` : ''}
+            ${oz && oz.url ? `<a class="btn btn-sm btn-blue" href="${esc(oz.url)}" target="_blank" rel="noopener">Перейти на ${isBk ? 'Booking' : (isTrip ? 'Trip.com' : 'Ozon')} ↗</a>` : ''}
           </div>
         </div>
         <div class="photos">
           ${zImgs.map(u => `<img src="${esc(u)}" referrerpolicy="no-referrer" onerror="if(!this.dataset.fb){this.dataset.fb=1;this.src='/api/img?u='+encodeURIComponent('${esc(u)}')}" onclick="zoomImg(this.src)">`).join('') || '<span style="color:var(--muted)">Нет фото или кандидат не выбран</span>'}
         </div>
         <div class="manual-row">
-          <input type="text" id="man_${idx}" value="${esc(oz ? oz.url : '')}" placeholder="${isBk ? 'Вставьте ссылку Booking.com или external_id...' : 'Вставьте ссылку Ozon Travel вручную...'}">
+          <input type="text" id="man_${idx}" value="${esc(oz ? oz.url : '')}" placeholder="${isBk ? 'Вставьте ссылку Booking.com или external_id...' : (isTrip ? 'Вставьте ссылку Trip.com вручную...' : 'Вставьте ссылку Ozon Travel вручную...')}">
           <button class="btn btn-sm btn-blue" onclick="loadManual(${idx})">🔗 Привязать</button>
           <a class="btn btn-sm" href="${qMail}" target="_blank" rel="noopener">🔎 Mail.ru</a>
           <a class="btn btn-sm" href="${qGoogle}" target="_blank" rel="noopener">Google</a>
-          ${isBk ? '' : `<button class="btn btn-sm" onclick="openOzonCopy('${esc(ostr.name || '')}')">🏨 Ozon</button>`}
+          ${(isBk || isTrip) ? '' : `<button class="btn btn-sm" onclick="openOzonCopy('${esc(ostr.name || '')}')">🏨 Ozon</button>`}
         </div>
       </div>
     </div>
@@ -956,18 +1096,55 @@ function copyLinksColumn() {
   });
 }
 
-function copyForWorkSheet() {
+function copyBookingIds() {
   const lines = ITEMS.map(it => {
     const oz = it.ozon || {};
-    const isNotFound = (it.decision === 'not_found') || (!oz.url && !it.ozon_url);
-    const ozUrl = isNotFound ? '' : (oz.url || it.ozon_url || '');
-    const hName = isNotFound ? '' : (oz.name || '');
-    const hAddr = isNotFound ? '' : (oz.address || '');
-    return [ozUrl, '', hName, hAddr].map(v => String(v).replace(/[\r\n\t]+/g, ' ')).join('\t');
+    const isNotFound = (it.decision === 'not_found') || (!oz.url && !(it.booking_url || ''));
+    return String(isNotFound ? (it.ext_id || '') : (oz.hotel_id || oz.external_id || it.ext_id || '')).replace(/[\r\n\t]+/g, ' ');
   });
   navigator.clipboard.writeText(lines.join('\n')).then(() => {
-    alert(`Скопировано ${lines.length} строк (url ozon | пропуск comment | hotel name | FullAddress). Вставляйте в колонку url ozon!`);
+    alert(`Скопировано ${lines.length} ID (столбец external_id). Вставляйте в столбец external_id!`);
   });
+}
+
+function copyForWorkSheet() {
+  const isBk = CURRENT_AGGREGATOR === 'booking';
+  const isTrip = CURRENT_AGGREGATOR === 'trip';
+  const tsvLines = [];
+  ITEMS.forEach(it => {
+    const oz = it.ozon || {};
+    const fallbackUrl = isBk ? (it.booking_url || '') : (isTrip ? (it.trip_url || '') : (it.ozon_url || ''));
+    const isNotFound = (it.decision === 'not_found') || (!oz.url && !fallbackUrl);
+    const isDirectUrl = (u) => {
+      if (!u) return false;
+      if (isBk) return /booking\.com\/hotel\/[a-z]{2}\//i.test(u);
+      if (isTrip) return /trip\.com\/hotels\//i.test(u);
+      return /ozon\.ru\/travel\/hotels\/product\//i.test(u);
+    };
+    const rawUrl = oz.url || fallbackUrl || '';
+    const ozUrl = (isNotFound || !isDirectUrl(rawUrl)) ? '' : rawUrl;
+    const hName = isNotFound ? '' : (oz.name || '');
+    const hAddr = isNotFound ? '' : (oz.address || '');
+
+    let cols;
+    if (isTrip) {
+      const trExt = isNotFound ? '' : (oz.hotelId || oz.external_id || '');
+      const trCountry = isNotFound ? '' : (oz.countryEnName || it.country_en || '');
+      const trCity = isNotFound ? '' : (oz.cityEnName || it.city_en || '');
+      cols = [ozUrl, trExt, hName, hAddr, trCountry, trCity];
+    } else {
+      cols = [ozUrl, '', hName, hAddr];
+    }
+    tsvLines.push(cols.map(v => String(v).replace(/[\r\n\t]+/g, ' ')).join('\t'));
+  });
+
+  const tsvText = tsvLines.join('\n');
+  const colLabel = isBk ? 'url booking' : (isTrip ? 'url_trip' : 'url ozon');
+  const msg = isTrip
+    ? `Скопировано ${tsvLines.length} строк (url_trip | external_id | name | address | country_en | city_en). Вставляйте в столбец url_trip!`
+    : `Скопировано ${tsvLines.length} строк (${colLabel} | пропуск 1 колонки | hotel name | FullAddress). Вставляйте в колонку ${colLabel}!`;
+
+  navigator.clipboard.writeText(tsvText).then(() => alert(msg));
 }
 
 function openCopyModal() {
@@ -1003,7 +1180,7 @@ function updateCopyPreview() {
     const oz = it.ozon || {};
     const m = oz.metrics || {};
     const decMap = { ok: 'Матч', addr: 'Адрес', name: 'Название', err: 'CRM', other: 'Другое', not_found: 'Нет на Озон' };
-    const fl = (it.flags || []).map(f => ({ addr: 'Адрес', name: 'Название' }[f] || f));
+    const fl = (it.flags || []).map(f => ({ addr: 'Адрес', name: 'Название', rebrand: 'Ребрендинг' }[f] || f));
     let st = decMap[it.decision] || (it.status === 'matched' ? 'Автоматч' : (oz.url ? 'Проверка' : 'Нет на Ozon'));
     if (it.decision === 'ok' && fl.length) st = `Матч (${fl.join(', ')})`;
     const isNotFound = (it.decision === 'not_found') || (!oz.url && !it.ozon_url);
@@ -1042,7 +1219,7 @@ function exportExcel() {
 }
 
 async function shutdownApp() {
-  if (!confirm('Закрыть OzonHotelSuite?')) return;
+  if (!confirm('Закрыть HotelMatcherSuite?')) return;
   try { await fetch('/api/shutdown', { method: 'POST' }); } catch {}
   document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:Segoe UI,sans-serif;font-size:18px;color:#e2e8f0;background:#0f172a;">✅ Программа закрыта. Эту вкладку можно закрыть крестиком.</div>';
   setTimeout(() => window.close(), 300);
@@ -1077,7 +1254,7 @@ class ServerState:
             if idx == 1 and any(h in low_line for h in ("master_id", "external_id", "external_code")) and "http" not in low_line:
                 continue
             parts = line.split("\t") if "\t" in line else re.split(r"\s{2,}|;|,", line)
-            ostr_u, ozon_u, bk_u, mid_v, ext_v, slug_v = "", "", "", "", "", ""
+            ostr_u, ozon_u, bk_u, tr_u, mid_v, ext_v, slug_v = "", "", "", "", "", "", ""
             for p in parts:
                 ps = p.strip()
                 if not ostr_u and "ostrovok.ru" in ps.lower():
@@ -1086,7 +1263,9 @@ class ServerState:
                     ozon_u = ps
                 elif not bk_u and "booking.com/hotel" in ps.lower():
                     bk_u = ps
-                elif not mid_v and ps.isdigit() and 4 <= len(ps) <= 10:
+                elif not tr_u and "trip.com/hotels" in ps.lower():
+                    tr_u = ps
+                elif not mid_v and not (ostr_u and re.search(r"(?:mid|hotel_id=)\d+", ostr_u, re.I)) and ps.isdigit() and 4 <= len(ps) <= 10:
                     mid_v = ps
                 elif aggregator == "booking" and not ext_v and ps.isdigit() and 3 <= len(ps) <= 12:
                     ext_v = ps
@@ -1105,11 +1284,12 @@ class ServerState:
                     "slug": slug_c,
                     "ozon_url": ozon_u,
                     "booking_url": bk_u,
+                    "trip_url": tr_u,
                 })
         return rows
 
     def start_batch(self, raw_text="", pre_rows=None, aggregator="ozon"):
-        agg = "booking" if aggregator == "booking" else "ozon"
+        agg = aggregator if aggregator in ("booking", "trip") else "ozon"
         rows = pre_rows if (pre_rows and len(pre_rows) > 0) else self.parse_raw_rows(raw_text, aggregator=agg)
         with self.lock:
             self.aggregator = agg
@@ -1117,7 +1297,7 @@ class ServerState:
                 {
                     **r,
                     "aggregator": agg,
-                    "mode": "pair" if (agg == "booking" or (r.get("ozon_url") and "ozon.ru" in r.get("ozon_url", "").lower())) else "search",
+                    "mode": "pair" if (agg == "booking" or (agg == "trip" and r.get("trip_url")) or (r.get("ozon_url") and "ozon.ru" in r.get("ozon_url", "").lower())) else "search",
                     "risk": 0,
                     "alerts": [],
                     "ostr": None,
@@ -1240,7 +1420,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/img":
             qs = urllib.parse.parse_qs(parsed.query)
             img_u = (qs.get("u") or [""])[0]
-            if not _is_safe_public_url(img_u, ("ostrovok.ru", "ozonusercontent.com", "bstatic.com")):
+            if not _is_safe_public_url(img_u, ("ostrovok.ru", "ozonusercontent.com", "bstatic.com", "tripcdn.com")):
                 self.send_error(403)
                 return
             try:
@@ -1283,6 +1463,7 @@ class Handler(BaseHTTPRequestHandler):
             warn_fill = PatternFill("solid", fgColor="FEF3C7")
             err_fill = PatternFill("solid", fgColor="FEE2E2")
             ok_fill = PatternFill("solid", fgColor="DCFCE7")
+            orange_fill = PatternFill("solid", fgColor="FED7AA")
 
             with STATE.lock:
                 agg_snap = STATE.aggregator
@@ -1292,7 +1473,7 @@ class Handler(BaseHTTPRequestHandler):
 
             main_headers = [
                 "data", "user", "ссылка на Островок", "master_id", "external_id" if agg_snap == "booking" else "otahotel_id",
-                "url booking" if agg_snap == "booking" else "url ozon", "comment", "hotel name", "FullAddress", "our_hotel_name", "city_en",
+                "url booking" if agg_snap == "booking" else ("url trip" if agg_snap == "trip" else "url ozon"), "comment", "hotel name", "FullAddress", "our_hotel_name", "city_en",
             ]
             diag_headers = ["Статус сверки", "Фото %", "Карта (м)", "Причина / Замечания"]
 
@@ -1323,30 +1504,44 @@ class Handler(BaseHTTPRequestHandler):
                 data_val = it.get("data") or (orig_cells[0].get("val", "") if len(orig_cells) > 0 and "http" not in orig_cells[0].get("val", "").lower() else "")
                 user_val = it.get("user") or (orig_cells[1].get("val", "") if len(orig_cells) > 1 and not orig_cells[1].get("val", "").isdigit() else "")
                 ostr_link = ostr.get("url") or it.get("ostr_url", "")
-                res_url = "" if it.get("decision") == "not_found" else (oz.get("url") or "")
+                raw_res_url = "" if it.get("decision") == "not_found" else (oz.get("url") or "")
+                if agg_snap == "booking" and raw_res_url and not re.search(r"booking\.com/hotel/[a-z]{2}/", raw_res_url, re.I):
+                    raw_res_url = ""
+                elif agg_snap == "trip" and raw_res_url and "trip.com/hotels" not in raw_res_url.lower():
+                    raw_res_url = ""
+                elif agg_snap == "ozon" and raw_res_url and "/travel/hotels/product/" not in raw_res_url.lower():
+                    raw_res_url = ""
+                res_url = raw_res_url
                 dec = it.get("decision", "pending")
-                status_map = {"ok": "Матч", "addr": "Адрес", "name": "Название", "err": "CRM", "other": "Другое", "not_found": "Нет на Озон"}
+                status_map = {"ok": "Матч", "addr": "Адрес", "name": "Название", "err": "CRM", "other": "Другое", "not_found": "Нет на Booking" if agg_snap == "booking" else ("Нет на Trip" if agg_snap == "trip" else "Нет на Озон")}
                 status_txt = status_map.get(dec) or (
                     "Автоматч" if it.get("status") == "matched" else (
                         "Есть недочёты" if (it.get("risk", 0) >= 2) else ("Ок" if oz else "Нет на Ozon")
                     )
                 )
-                flags_list = [{"addr": "Адрес", "name": "Название"}.get(f, f) for f in (it.get("flags") or [])]
+                flags_list = [{"addr": "Адрес", "name": "Название", "rebrand": "Ребрендинг"}.get(f, f) for f in (it.get("flags") or [])]
                 if dec == "ok" and flags_list:
                     status_txt = f"Матч ({', '.join(flags_list)})"
                 alerts_txt = "; ".join(it.get("alerts") or [])
                 is_nf = (dec == "not_found") or (not res_url)
-                city_en_val = it.get("city_en") or translate_city_en(ostr.get("city", "")) or ostr.get("city", "")
-                our_name_val = it.get("our_hotel_name") or ostr.get("name", "")
+                city_en_val = (oz.get("cityEnName") if (agg_snap == "trip" and oz) else "") or it.get("city_en") or translate_city_en(ostr.get("city", "")) or ostr.get("city", "")
+                our_name_val = (oz.get("countryEnName") if (agg_snap == "trip" and oz) else "") or it.get("country_en") or it.get("our_hotel_name") or ostr.get("name", "") if agg_snap == "trip" else (it.get("our_hotel_name") or ostr.get("name", ""))
 
-                row_tint = err_fill if (dec == "err" or it.get("risk", 0) >= 3) else (warn_fill if it.get("risk", 0) >= 2 else (ok_fill if (dec == "ok" or it.get("status") == "matched") else None))
+                is_broken_row = (it.get("status") in ("error", "not_found")) or any(k in alerts_txt.lower() for k in ("404", "не загрузил", "не открыл", "не найден"))
+                row_tint = err_fill if (dec == "err" or it.get("risk", 0) >= 3 or is_broken_row) else (warn_fill if it.get("risk", 0) >= 2 else (ok_fill if (dec == "ok" or it.get("status") == "matched") else None))
 
+                actual_bk_id = "" if is_nf else str(oz.get("hotel_id") or oz.get("external_id") or "")
+                orig_bk_id = str(it.get("ext_id") or "").strip()
+                id_changed = (agg_snap == "booking" and not is_nf and actual_bk_id and orig_bk_id and actual_bk_id != orig_bk_id)
+                if id_changed:
+                    alerts_txt = f"ID изменён ({orig_bk_id} -> {actual_bk_id})" + (f"; {alerts_txt}" if alerts_txt else "")
+                col5_val = (actual_bk_id or orig_bk_id or it.get("slug", "")) if agg_snap == "booking" else ((str(oz.get("hotelId") or "") if (agg_snap == "trip" and oz and not is_nf) else "") or it.get("slug", ""))
                 main_vals = [
                     data_val,
                     user_val,
                     ostr_link,
                     it.get("mid", ""),
-                    it.get("slug", ""),
+                    col5_val,
                     res_url,
                     "",
                     "" if is_nf else oz.get("name", ""),
@@ -1364,7 +1559,9 @@ class Handler(BaseHTTPRequestHandler):
                     elif c_i == 6 and res_url:
                         c_obj.hyperlink = res_url
                         c_obj.font = link_font
-                    if c_i in (6, 8, 9) and row_tint:
+                    if c_i == 5 and id_changed:
+                        c_obj.fill = orange_fill
+                    elif (c_i in (6, 8, 9) or is_broken_row) and row_tint:
                         c_obj.fill = row_tint
 
                 ws.cell(row_offset, sep_col, "").fill = green_sep_fill
@@ -1400,7 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
             data = buf.getvalue()
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            self.send_header("Content-Disposition", "attachment; filename=ozon_suite_result.xlsx")
+            self.send_header("Content-Disposition", "attachment; filename=hotel_matcher_suite_result.xlsx")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -1437,7 +1634,10 @@ class Handler(BaseHTTPRequestHandler):
                         STATE.orig_rows_meta = res["orig_meta"]
                         STATE.orig_col_count = res["orig_cols"]
                     if agg == "booking":
-                        lines = [f"{r.get('mid', '')}\t{r.get('ext_id', '')}".strip("\t") for r in rows]
+                        lines = [
+                            (f"{r['ostr_url']}\t{r.get('ext_id', '')}" if r.get("ostr_url") else f"{r.get('mid', '')}\t{r.get('ext_id', '')}").strip("\t")
+                            for r in rows
+                        ]
                     else:
                         lines = [
                             (f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}\t{r['ozon_url']}" if r.get("ozon_url") else f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}").rstrip("\t")
@@ -1469,7 +1669,10 @@ class Handler(BaseHTTPRequestHandler):
                     STATE.orig_rows_meta = res.get("orig_meta") or {}
                     STATE.orig_col_count = res.get("orig_cols") or 5
                 if agg == "booking":
-                    lines = [f"{r.get('mid', '')}\t{r.get('ext_id', '')}".strip("\t") for r in rows]
+                    lines = [
+                        (f"{r['ostr_url']}\t{r.get('ext_id', '')}" if r.get("ostr_url") else f"{r.get('mid', '')}\t{r.get('ext_id', '')}").strip("\t")
+                        for r in rows
+                    ]
                 else:
                     lines = [
                         (f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}\t{r['ozon_url']}" if r.get("ozon_url") else f"{r['ostr_url']}\t{r['mid']}\t{r['slug']}").rstrip("\t")
@@ -1507,7 +1710,7 @@ class Handler(BaseHTTPRequestHandler):
             idx = int(payload["idx"])
             flag = str(payload.get("flag") or "")
             with STATE.lock:
-                if 0 <= idx < len(STATE.items) and flag in ("addr", "name"):
+                if 0 <= idx < len(STATE.items) and flag in ("addr", "name", "rebrand"):
                     fl = list(STATE.items[idx].get("flags") or [])
                     if flag in fl:
                         fl.remove(flag)
@@ -1619,6 +1822,13 @@ class Handler(BaseHTTPRequestHandler):
                             "images": [],
                             "metrics": {},
                         }
+            elif agg == "trip":
+                clean_tr = _build_trip_detail_url(url) or url
+                det = STATE.engine.run_in_browser_thread(
+                    extract_trip_page_details, STATE.engine.browser, clean_tr, cache=STATE.engine.cache
+                )
+                if not det:
+                    det = {"url": clean_tr, "name": "", "address": "", "images": [], "metrics": {}}
             else:
                 clean_oz = STATE.engine.browser._clean_ozon_url(url) or url
                 if not clean_oz:
